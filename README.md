@@ -11,7 +11,7 @@ watch the bus voltage and per-port current live. No browser needed.
 
 <p align="center">
 <a href="https://github.com/toasty-wheeler/HubScreen/releases/latest"><b>Download the latest release</b></a><br>
-<sub>Windows 10/11 · a single 180 KB exe, nothing to install (uses the .NET Framework 4.8 built into Windows)</sub>
+<sub>Windows 10/11 · a single 250 KB exe, nothing to install (uses the .NET Framework 4.8 built into Windows)</sub>
 </p>
 
 <p align="center"><img src="docs/hub.gif" width="560" alt="The hub showing an image put on it with HubScreen"></p>

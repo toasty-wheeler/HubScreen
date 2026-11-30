@@ -20,10 +20,12 @@ public static class Crc32
         return t;
     }
 
-    public static uint Compute(ReadOnlySpan<byte> data)
+    public static uint Compute(byte[] data) => Compute(data, 0, data.Length);
+
+    public static uint Compute(byte[] data, int offset, int count)
     {
         uint c = 0xFFFFFFFF;
-        foreach (byte b in data) c = Table[(c ^ b) & 0xFF] ^ (c >> 8);
+        for (int i = offset, end = offset + count; i < end; i++) c = Table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
         return c ^ 0xFFFFFFFF;
     }
 }
@@ -151,8 +153,7 @@ public sealed class HubLink : IDisposable
         var f = new byte[FrameSize];
         f[0] = cmd;
         Array.Copy(payload, 0, f, 1, Math.Min(payload.Length, PayloadSize));
-        uint crc = Crc32.Compute(f.AsSpan(0, FrameSize - 4));
-        BitConverter.TryWriteBytes(f.AsSpan(FrameSize - 4), crc);
+        Compat.PutU32(f, FrameSize - 4, Crc32.Compute(f, 0, FrameSize - 4));
         lock (writeLock)
         {
             var sp = port ?? throw new InvalidOperationException("Hub is not connected.");
@@ -176,7 +177,7 @@ public sealed class HubLink : IDisposable
     {
         var data = new byte[cfg.Length + 4];
         cfg.CopyTo(data, 0);
-        BitConverter.TryWriteBytes(data.AsSpan(cfg.Length), Crc32.Compute(cfg));
+        Compat.PutU32(data, cfg.Length, Crc32.Compute(cfg));
         int total = (data.Length + ChunkData - 1) / ChunkData;
         for (int i = 0, off = 0; i < total; i++)
         {
@@ -229,7 +230,7 @@ public sealed class HubLink : IDisposable
                 {
                     var frame = acc.GetRange(0, FrameSize).ToArray();
                     uint crc = BitConverter.ToUInt32(frame, FrameSize - 4);
-                    if (crc == Crc32.Compute(frame.AsSpan(0, FrameSize - 4)))
+                    if (crc == Crc32.Compute(frame, 0, FrameSize - 4))
                     {
                         acc.RemoveRange(0, FrameSize);
                         try { Handle(frame); }
@@ -279,7 +280,8 @@ public sealed class HubLink : IDisposable
                     cfgLen += len;
                     if (index + 1 == total && cfgLen >= 4)
                     {
-                        var body = cfgBuf.AsSpan(0, cfgLen - 4).ToArray();
+                        var body = new byte[cfgLen - 4];
+                        Array.Copy(cfgBuf, body, body.Length);
                         uint crc = BitConverter.ToUInt32(cfgBuf, cfgLen - 4);
                         cfgLen = 0;
                         if (crc == Crc32.Compute(body)) ConfigReceived?.Invoke(body);
@@ -326,7 +328,7 @@ public sealed class HubLink : IDisposable
                 var data = uploadData;
                 if (data == null) { LogLine?.Invoke("hub asked for upload data but none pending"); break; }
                 int off = (int)U32(t, 2), len = U16(t, 6);
-                len = Math.Clamp(Math.Min(len, data.Length - off), 0, PayloadSize - 7);
+                len = Compat.Clamp(Math.Min(len, data.Length - off), 0, PayloadSize - 7);
                 var p = Payload(2, (byte)off, (byte)(off >> 8), (byte)(off >> 16), (byte)(off >> 24), (byte)len, (byte)(len >> 8));
                 Array.Copy(data, off, p, 7, len);
                 Send(CmdFlash, p);

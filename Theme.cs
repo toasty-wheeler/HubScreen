@@ -57,7 +57,7 @@ public static class Theme
         return Color.FromArgb(M(a.A, b.A), M(a.R, b.R), M(a.G, b.G), M(a.B, b.B));
     }
 
-    public static Color WithAlpha(Color c, int a) => Color.FromArgb(Math.Clamp(a, 0, 255), c.R, c.G, c.B);
+    public static Color WithAlpha(Color c, int a) => Color.FromArgb(Compat.Clamp(a, 0, 255), c.R, c.G, c.B);
 
     /// <summary>Text on the accent colour: white, or near-black on a light accent.</summary>
     public static Color OnAccent()

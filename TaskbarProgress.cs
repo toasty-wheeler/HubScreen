@@ -50,7 +50,7 @@ public static class TaskbarProgress
             if (l == null) return;
             l.SetProgressState(hwnd, state);
             if (state is State.Normal or State.Error or State.Paused)
-                l.SetProgressValue(hwnd, (ulong)Math.Clamp(percent * 10, 0, 1000), 1000);
+                l.SetProgressValue(hwnd, (ulong)Compat.Clamp(percent * 10, 0, 1000), 1000);
         }
         catch { }
     }

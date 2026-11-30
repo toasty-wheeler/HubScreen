@@ -19,7 +19,7 @@ public sealed class SelfTest
             Dir = dir,
             Seconds = secs > 0 ? secs : 6,
             AddFiles = (Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_ADD") ?? "")
-                .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                .Split(';').Select(s => s.Trim()).Where(s => s.Length > 0).ToArray(),
             ReadBack = Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_READBACK") == "1",
         };
     }
@@ -54,7 +54,8 @@ static class Program
             return;
         }
 
-        ApplicationConfiguration.Initialize();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         bool startHidden = args.Contains("--tray", StringComparer.OrdinalIgnoreCase);
         Application.Run(new MainForm(selfTest, startHidden));
     }

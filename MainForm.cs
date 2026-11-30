@@ -98,7 +98,7 @@ public sealed class MainForm : Form
         AllowDrop = true;
         KeyPreview = true;
 
-        themeMode = Registry.GetValue(@"HKEY_CURRENT_USER\" + AppKey, "Theme", 0) is int t ? Math.Clamp(t, 0, 2) : 0;
+        themeMode = Registry.GetValue(@"HKEY_CURRENT_USER\" + AppKey, "Theme", 0) is int t ? Compat.Clamp(t, 0, 2) : 0;
         Theme.LoadAccent();
         Theme.IsDark = themeMode == 2 || (themeMode == 0 && Theme.SystemDark());
         scale = DeviceDpi / 96f;
@@ -173,15 +173,52 @@ public sealed class MainForm : Form
     {
         base.OnHandleCreated(e);
         ApplyTheme();
+        // the window can open on a monitor whose scaling differs from the primary one
+        try
+        {
+            int dpi = (int)GetDpiForWindow(Handle);
+            if (dpi > 0 && Math.Abs(dpi / 96f - scale) > 0.01f)
+            {
+                float k = dpi / 96f / scale;
+                SetScale(dpi);
+                ClientSize = new Size((int)(ClientSize.Width * k), (int)(ClientSize.Height * k));
+            }
+        }
+        catch (EntryPointNotFoundException) { }
     }
 
-    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    void SetScale(int dpi)
     {
-        base.OnDpiChanged(e);
-        scale = e.DeviceDpiNew / 96f;
+        scale = dpi / 96f;
         F.Dispose();
         F = new Fonts(scale);
+        MinimumSize = new Size((int)S(1000), (int)S(720));
         Invalidate();
+    }
+
+    // .NET Framework only rescales on its own with an app.config switch, so the
+    // per-monitor DPI change (WM_DPICHANGED) is handled here to keep a single exe
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x02E0)
+        {
+            int dpi = (int)((long)m.WParam & 0xFFFF);
+            var r = Marshal.PtrToStructure<RECT>(m.LParam);
+            MinimumSize = Size.Empty;
+            SetScale(dpi);
+            SetWindowPos(Handle, IntPtr.Zero, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, 0x0014); // NOZORDER | NOACTIVATE
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     protected override bool ShowWithoutActivation => selfTest != null;
@@ -392,7 +429,7 @@ public sealed class MainForm : Form
         Invalidate();
     }
 
-    static float Distance(PointF a, PointF b) => MathF.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
+    static float Distance(PointF a, PointF b) => (float)Math.Sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y));
 
     Elem AddElem(RectangleF r, Action? click, Action<PointF>? drag = null)
     {
@@ -426,7 +463,7 @@ public sealed class MainForm : Form
         DrawHeader(g, m, w);
         float powerH = S(210), top = S(84);
         var power = new RectangleF(m, h - m - powerH, w - 2 * m, powerH);
-        float setW = Math.Clamp(w * 0.31f, S(340), S(400));
+        float setW = Compat.Clamp(w * 0.31f, S(340), S(400));
         var settings = new RectangleF(w - m - setW, top, setW, power.Y - S(16) - top);
         float leftW = settings.X - S(20) - m;
         var actions = new RectangleF(m, power.Y - S(12) - S(44), leftW, S(44));
@@ -582,7 +619,7 @@ public sealed class MainForm : Form
         int slots = album.Count + 1;
         int rows = (slots + L.Cols - 1) / L.Cols;
         float contentH = rows * L.H + (rows - 1) * L.Gap;
-        folderScroll = Math.Clamp(folderScroll, 0, Math.Max(0, contentH - view.Height));
+        folderScroll = Compat.Clamp(folderScroll, 0, Math.Max(0, contentH - view.Height));
         lastLayout = L;
 
         var state = g.Save();
@@ -800,7 +837,7 @@ public sealed class MainForm : Form
         Gfx.Text(g, "0 A", F.Tiny, p.Subtext, new RectangleF(r.X, ar.Bottom - S(12), lw, S(14)), StringAlignment.Far);
         Gfx.Text(g, "last minute", F.Tiny, p.Subtext, new RectangleF(plot.X, plot.Bottom + S(4), plot.Width, S(14)), StringAlignment.Center);
 
-        float Y(double v, double min, double max, RectangleF rr) => (float)(rr.Bottom - (Math.Clamp(v, min, max) - min) / (max - min) * rr.Height);
+        float Y(double v, double min, double max, RectangleF rr) => (float)(rr.Bottom - (Compat.Clamp(v, min, max) - min) / (max - min) * rr.Height);
         if (4.75 > vMin && 4.75 < vMax)
         {
             using var dash = new Pen(Theme.WithAlpha(Theme.Green, 110), S(1)) { DashPattern = [3f, 3f] };
@@ -952,7 +989,7 @@ public sealed class MainForm : Form
         g.Restore(state);
 
         settingsContentH = y - S(20) - y0;
-        settingsScroll = Math.Clamp(settingsScroll, 0, Math.Max(0, settingsContentH - view.Height));
+        settingsScroll = Compat.Clamp(settingsScroll, 0, Math.Max(0, settingsContentH - view.Height));
         if (settingsContentH > view.Height)
         {
             float barH = Math.Max(S(30), view.Height * view.Height / settingsContentH);
@@ -1025,12 +1062,12 @@ public sealed class MainForm : Form
         var track = new RectangleF(r.X + S(18), r.Y + S(35), r.Width - S(36), S(4));
         Elem? el = live ? AddElem(r, null, pt =>
         {
-            float f = Math.Clamp((pt.X - track.X) / Math.Max(1, track.Width), 0, 1);
-            int v = Math.Clamp(lo + (int)Math.Round(f * (hi - lo)), lo, hi);
+            float f = Compat.Clamp((pt.X - track.X) / Math.Max(1, track.Width), 0, 1);
+            int v = Compat.Clamp(lo + (int)Math.Round(f * (hi - lo)), lo, hi);
             set(v);
             ConfigEdited();
         }) : null;
-        value = Math.Clamp(value, lo, hi);
+        value = Compat.Clamp(value, lo, hi);
         var text = live ? p.Text : Theme.WithAlpha(p.Text, 110);
         var sub = live ? p.Subtext : Theme.WithAlpha(p.Subtext, 110);
         Gfx.Text(g, label, F.Caption, text, new RectangleF(r.X + S(16), r.Y + S(8), r.Width - S(100), S(18)));
@@ -1394,7 +1431,7 @@ public sealed class MainForm : Form
         {
             cfg = HubConfig.Unpack(body);
             cfgLoaded = true;
-            AddLog("config: " + Convert.ToHexString(body));
+            AddLog("config: " + Compat.Hex(body));
             Invalidate();
         }
         catch (Exception ex) { AddLog("bad config: " + ex.Message); }
@@ -1492,9 +1529,18 @@ public sealed class MainForm : Form
             var sb = new StringBuilder();
             sb.AppendLine($"port: {link.PortName} open={link.IsOpen} demo={demo}");
             sb.AppendLine($"info: {link.Info}");
-            sb.AppendLine($"configLoaded: {cfgLoaded}  packed: {Convert.ToHexString(cfg.Pack())}");
+            sb.AppendLine($"configLoaded: {cfgLoaded}  packed: {Compat.Hex(cfg.Pack())}");
             SetOp("Writing… 40%", 40);
             sb.AppendLine($"taskbar progress: {TaskbarProgress.Available}");
+            if (Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_FLASH") is { Length: > 0 } flashPath)
+            {
+                // codec check: the album as flash bytes, parsed back
+                var flash = ImageCodec.Build(album, 16 * 1024 * 1024);
+                File.WriteAllBytes(flashPath, flash);
+                var back = ImageCodec.Parse(flash);
+                sb.AppendLine($"flash: {flash.Length} bytes, parsed back {back.Count} entries, {ImageCodec.TotalFrames(back)} frames, names {string.Join(",", back.Select(b => b.Name))}");
+                foreach (var b in back) b.Dispose();
+            }
             sb.AppendLine($"readings: {history.Count}");
             foreach (var r in history.TakeLast(3)) sb.AppendLine($"  {r}");
             sb.AppendLine($"album: {album.Count} entries, {ImageCodec.TotalFrames(album)} frames");

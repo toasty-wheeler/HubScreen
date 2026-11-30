@@ -112,20 +112,20 @@ public static class ImageCodec
             int start = dataOff;
             foreach (var f in img.Frames)
             {
-                Encode(f, buf.AsSpan(dataOff, FrameBytes));
+                Encode(f, buf, dataOff);
                 dataOff += FrameBytes;
             }
             int size = dataOff - start;
-            var e = buf.AsSpan(i * EntrySize, EntrySize);
-            BitConverter.TryWriteBytes(e[0..], Magic);
-            BitConverter.TryWriteBytes(e[4..], (ushort)Width);
-            BitConverter.TryWriteBytes(e[6..], (ushort)Height);
-            BitConverter.TryWriteBytes(e[8..], (ushort)img.Frames.Count);
-            BitConverter.TryWriteBytes(e[10..], (ushort)(img.Frames.Count > 1 ? Math.Clamp(img.DelayMs, 0, 65535) : 0));
-            BitConverter.TryWriteBytes(e[12..], (uint)start);
-            BitConverter.TryWriteBytes(e[16..], (uint)size);
-            BitConverter.TryWriteBytes(e[20..], Crc32.Compute(buf.AsSpan(start, size)));
-            BitConverter.TryWriteBytes(e[24..], Crc32.Compute(e[..24]));
+            int e = i * EntrySize;
+            Compat.PutU32(buf, e, Magic);
+            Compat.PutU16(buf, e + 4, Width);
+            Compat.PutU16(buf, e + 6, Height);
+            Compat.PutU16(buf, e + 8, img.Frames.Count);
+            Compat.PutU16(buf, e + 10, img.Frames.Count > 1 ? Compat.Clamp(img.DelayMs, 0, 65535) : 0);
+            Compat.PutU32(buf, e + 12, (uint)start);
+            Compat.PutU32(buf, e + 16, (uint)size);
+            Compat.PutU32(buf, e + 20, Crc32.Compute(buf, start, size));
+            Compat.PutU32(buf, e + 24, Crc32.Compute(buf, e, 24));
         }
         return buf;
     }
@@ -138,18 +138,17 @@ public static class ImageCodec
         {
             int p = i * EntrySize;
             if (p + EntrySize > flash.Length) break;
-            var e = flash.AsSpan(p, EntrySize);
-            if (BitConverter.ToUInt32(e) != Magic) break;
-            int w = BitConverter.ToUInt16(e[4..]), h = BitConverter.ToUInt16(e[6..]);
-            int frames = BitConverter.ToUInt16(e[8..]), delay = BitConverter.ToUInt16(e[10..]);
-            long off = BitConverter.ToUInt32(e[12..]), size = BitConverter.ToUInt32(e[16..]);
-            uint dataCrc = BitConverter.ToUInt32(e[20..]), entCrc = BitConverter.ToUInt32(e[24..]);
-            if (entCrc != Crc32.Compute(e[..24])) break;
+            if (BitConverter.ToUInt32(flash, p) != Magic) break;
+            int w = BitConverter.ToUInt16(flash, p + 4), h = BitConverter.ToUInt16(flash, p + 6);
+            int frames = BitConverter.ToUInt16(flash, p + 8), delay = BitConverter.ToUInt16(flash, p + 10);
+            long off = BitConverter.ToUInt32(flash, p + 12), size = BitConverter.ToUInt32(flash, p + 16);
+            uint dataCrc = BitConverter.ToUInt32(flash, p + 20), entCrc = BitConverter.ToUInt32(flash, p + 24);
+            if (entCrc != Crc32.Compute(flash, p, 24)) break;
             if (w <= 0 || h <= 0 || frames <= 0 || off + size > flash.Length || size < (long)w * h * 2 * frames) break;
-            bool dataOk = dataCrc == Crc32.Compute(flash.AsSpan((int)off, (int)size));
+            bool dataOk = dataCrc == Crc32.Compute(flash, (int)off, (int)size);
             var bmps = new List<Bitmap>();
             for (int f = 0; f < frames; f++)
-                bmps.Add(Decode(flash.AsSpan((int)(off + (long)f * w * h * 2), w * h * 2), w, h));
+                bmps.Add(Decode(flash, (int)(off + (long)f * w * h * 2), w, h));
             list.Add(new HubImage
             {
                 Name = $"hub #{i + 1}" + (dataOk ? "" : " (CRC bad)"),
@@ -161,7 +160,7 @@ public static class ImageCodec
     }
 
     /// <summary>32bpp bitmap -> RGB565 big-endian.</summary>
-    public static void Encode(Bitmap bmp, Span<byte> dst)
+    public static void Encode(Bitmap bmp, byte[] dst, int at)
     {
         var rect = new Rectangle(0, 0, Width, Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -175,7 +174,7 @@ public static class ImageCodec
                 {
                     int b = row[x * 4], g = row[x * 4 + 1], r = row[x * 4 + 2];
                     int v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
-                    int o = (y * Width + x) * 2;
+                    int o = at + (y * Width + x) * 2;
                     dst[o] = (byte)(v >> 8);
                     dst[o + 1] = (byte)v;
                 }
@@ -185,7 +184,7 @@ public static class ImageCodec
     }
 
     /// <summary>RGB565 big-endian -> 32bpp bitmap.</summary>
-    public static Bitmap Decode(ReadOnlySpan<byte> src, int w, int h)
+    public static Bitmap Decode(byte[] src, int at, int w, int h)
     {
         var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
@@ -196,7 +195,7 @@ public static class ImageCodec
             {
                 for (int x = 0; x < w; x++)
                 {
-                    int i = (y * w + x) * 2;
+                    int i = at + (y * w + x) * 2;
                     int v = (src[i] << 8) | src[i + 1];
                     int r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
                     row[x * 4] = (byte)((b << 3) | (b >> 2));

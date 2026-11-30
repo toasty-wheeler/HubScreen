@@ -3,14 +3,15 @@
 <h1 align="center">HubScreen</h1>
 
 <p align="center">
-A native Windows app for the <b>HM HUB</b> USB hub with a screen, replacing the hmlab.tech web driver.<br>
+A native Windows app for the <b>HMLab HUB Pro</b> (shows up as “HM HUB”), the USB hub with a screen,<br>
+replacing the hmlab.tech web driver.<br>
 Put images and GIFs on the hub's screen, watch the bus voltage and per-port current live,
 and change the hub's display, slideshow and gesture settings. No browser needed.
 </p>
 
 <p align="center">
 <a href="https://github.com/toasty-wheeler/HubScreen/releases/latest"><b>Download the latest release</b></a><br>
-<sub>Windows 10/11 x64 · a single exe, no install or .NET runtime needed</sub>
+<sub>Windows 10/11 · a single 180 KB exe, nothing to install (uses the .NET Framework 4.8 built into Windows)</sub>
 </p>
 
 <p align="center"><img src="docs/window.png" alt="HubScreen window"></p>

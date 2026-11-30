@@ -46,7 +46,7 @@ public sealed class HubConfig
             Language = b[0], WebHelp = b[1], StartPage = b[2], Orientation = b[3], Brightness = b[4],
             AlbumFill = b[5], AlbumTrimFrames = b[6], SingleTap = b[7], DoubleTap = b[8], Tilt = b[9],
             Shake = b[10], ShakeSensitivity = b[11], ScreenFollowsPc = b[12],
-            Reserved = b[13..18],
+            Reserved = b.Skip(13).Take(5).ToArray(),
             PowerStyle = b[18], SlideRandom = b[19],
             Transitions = (ushort)(b[20] | (b[21] << 8)),
             SlideInterval = b[22], SrgbStyle = b[23],

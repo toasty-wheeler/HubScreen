@@ -103,7 +103,7 @@ public sealed class MainForm : Form
         Theme.IsDark = themeMode == 2 || (themeMode == 0 && Theme.SystemDark());
         scale = DeviceDpi / 96f;
         F = new Fonts(scale);
-        ClientSize = new Size((int)S(1180), (int)S(840));
+        ClientSize = new Size((int)S(1180), (int)S(860));
         MinimumSize = new Size((int)S(1000), (int)S(720));
         startWithWindows = StartsWithWindows();
         onTop = Registry.GetValue(@"HKEY_CURRENT_USER\" + AppKey, "OnTop", 0) is 1;
@@ -424,7 +424,7 @@ public sealed class MainForm : Form
         Gfx.Glow(g, w / 2, h * 0.4f, w * 0.6f, h * 0.55f, Theme.WithAlpha(Theme.Accent, Theme.IsDark ? 34 : 20));
 
         DrawHeader(g, m, w);
-        float powerH = S(176), top = S(84);
+        float powerH = S(210), top = S(84);
         var power = new RectangleF(m, h - m - powerH, w - 2 * m, powerH);
         float setW = Math.Clamp(w * 0.31f, S(340), S(400));
         var settings = new RectangleF(w - m - setW, top, setW, power.Y - S(16) - top);
@@ -767,25 +767,8 @@ public sealed class MainForm : Form
 
     void DrawPower(Graphics g, RectangleF r)
     {
-        var p = Theme.P;
-        Gfx.FillRound(g, r, S(12), p.Card);
-        var last = history.Count > 0 ? history[^1] : null;
-
-        float x = r.X + S(20), top = r.Y + (r.Height - S(96)) / 2;
-        Gfx.Text(g, "BUS VOLTAGE", F.Section, p.Subtext, new RectangleF(x, top, S(200), S(18)));
-        Gfx.Text(g, last == null ? "–.–– V" : $"{last.Volts:0.00} V", F.Huge, p.Text, new RectangleF(x - S(3), top + S(20), S(200), S(46)));
-        if (last != null)
-        {
-            var (text, c) = Health(last.Volts);
-            using var b = new SolidBrush(c);
-            g.FillEllipse(b, x, top + S(80), S(9), S(9));
-            Gfx.Text(g, text, F.Caption, p.Subtext, new RectangleF(x + S(15), top + S(74), S(196), S(20)));
-        }
-        else Gfx.Text(g, link.IsOpen ? "Waiting for readings" : "Hub not connected", F.Caption, p.Subtext, new RectangleF(x, top + S(74), S(210), S(20)));
-
-        float sep = r.X + S(240);
-        using (var pen = new Pen(p.Line, S(1))) g.DrawLine(pen, sep, r.Y + S(18), sep, r.Bottom - S(18));
-        DrawChart(g, new RectangleF(sep + S(16), r.Y + S(14), r.Right - S(20) - sep - S(16), r.Height - S(24)), last);
+        Gfx.FillRound(g, r, S(12), Theme.P.Card);
+        DrawChart(g, RectangleF.Inflate(r, -S(16), -S(14)), history.Count > 0 ? history[^1] : null);
     }
 
     void DrawChart(Graphics g, RectangleF r, PowerReading? last)
@@ -793,21 +776,19 @@ public sealed class MainForm : Form
         var p = Theme.P;
         const double window = 60;
         float labelW = S(40);
-
-        // the total sits over the graphs
-        Gfx.Text(g, "TOTAL", F.Section, p.Subtext, new RectangleF(r.X + labelW, r.Y, S(50), S(24)));
-        string total = last == null ? "–.–– A" : $"{last.Total:0.00} A  ·  {last.Total * last.Volts:0.0} W";
-        Gfx.Text(g, total, F.Big, p.Text, new RectangleF(r.X + labelW + S(48), r.Y - S(1), S(300), S(26)));
-
-        var plot = new RectangleF(r.X + labelW, r.Y + S(32), r.Width - labelW, r.Height - S(32) - S(18));
+        var plot = new RectangleF(r.X + labelW, r.Y, r.Width - labelW, r.Height - S(18));
         chartPlot = plot;
-        float gap = S(8), vh = (plot.Height - gap) * 0.36f;
+        float gap = S(10), vh = (plot.Height - gap) / 2;
         var vr = new RectangleF(plot.X, plot.Y, plot.Width, vh);
         var ar = new RectangleF(plot.X, plot.Y + vh + gap, plot.Width, plot.Height - vh - gap);
         Gfx.FillRound(g, RectangleF.Inflate(vr, S(2), S(2)), S(6), Theme.WithAlpha(p.Segment, 120));
         Gfx.FillRound(g, RectangleF.Inflate(ar, S(2), S(2)), S(6), Theme.WithAlpha(p.Segment, 120));
 
-        double vMin = 4.0, vMax = 5.5;
+        // the voltage scale follows the readings so small sags show up
+        double vMin = 4.5, vMax = 5.3;
+        foreach (var d in history) { vMin = Math.Min(vMin, d.Volts - 0.05); vMax = Math.Max(vMax, d.Volts + 0.05); }
+        vMin = Math.Floor(vMin * 10) / 10;
+        vMax = Math.Ceiling(vMax * 10) / 10;
         double aMax = 0.5;
         foreach (var d in history) aMax = Math.Max(aMax, d.Total);
         aMax = Math.Ceiling(aMax * 2) / 2;
@@ -820,11 +801,13 @@ public sealed class MainForm : Form
         Gfx.Text(g, "last minute", F.Tiny, p.Subtext, new RectangleF(plot.X, plot.Bottom + S(4), plot.Width, S(14)), StringAlignment.Center);
 
         float Y(double v, double min, double max, RectangleF rr) => (float)(rr.Bottom - (Math.Clamp(v, min, max) - min) / (max - min) * rr.Height);
-        using (var dash = new Pen(Theme.WithAlpha(Theme.Green, 110), S(1)) { DashPattern = [3f, 3f] })
+        if (4.75 > vMin && 4.75 < vMax)
+        {
+            using var dash = new Pen(Theme.WithAlpha(Theme.Green, 110), S(1)) { DashPattern = [3f, 3f] };
             g.DrawLine(dash, vr.X, Y(4.75, vMin, vMax, vr), vr.Right, Y(4.75, vMin, vMax, vr));
+        }
 
-        if (history.Count < 2) return;
-        var now = history[^1].Time;
+        DateTime now = history.Count > 0 ? history[^1].Time : DateTime.Now;
         float X(PowerReading d) => plot.Right - (float)((now - d.Time).TotalSeconds / window * plot.Width);
         void Line(Func<PowerReading, double> sel, double min, double max, RectangleF rr, Color c, float width)
         {
@@ -841,8 +824,37 @@ public sealed class MainForm : Form
         Line(d => d.LowerC, 0, aMax, ar, Theme.Ports[1], S(1.75));
         Line(d => d.APort, 0, aMax, ar, Theme.Ports[2], S(1.75));
 
+        // the readings sit on top of their graphs
+        var pill = Theme.Mix(Theme.WithAlpha(p.Card, 255), p.Bg, Theme.IsDark ? 0.25f : 0f);
+        void Overlay(RectangleF rr, string label, string value, Color? dot, string? note)
+        {
+            float lwid = g.MeasureString(label, F.Section).Width, vwid = g.MeasureString(value, F.Big).Width;
+            float nwid = note == null ? 0 : g.MeasureString(note, F.Caption).Width + S(16);
+            var box = new RectangleF(rr.X + S(6), rr.Y + S(6), S(10) + lwid + S(4) + vwid + nwid + S(8), S(30));
+            Gfx.FillRound(g, box, S(8), Theme.WithAlpha(pill, 230));
+            float x = box.X + S(10);
+            Gfx.Text(g, label, F.Section, p.Subtext, new RectangleF(x, box.Y, lwid + S(2), box.Height));
+            x += lwid + S(4);
+            Gfx.Text(g, value, F.Big, p.Text, new RectangleF(x, box.Y - S(1), vwid + S(4), box.Height));
+            if (note == null) return;
+            x += vwid + S(6);
+            using (var b = new SolidBrush(dot ?? p.Subtext)) g.FillEllipse(b, x, box.Y + box.Height / 2 - S(4), S(8), S(8));
+            Gfx.Text(g, note, F.Caption, p.Subtext, new RectangleF(x + S(12), box.Y, nwid, box.Height));
+        }
+        if (last != null)
+        {
+            var (text, c) = Health(last.Volts);
+            Overlay(vr, "BUS VOLTAGE", $"{last.Volts:0.00} V", c, text);
+            Overlay(ar, "TOTAL", $"{last.Total:0.00} A  ·  {last.Total * last.Volts:0.0} W", null, null);
+        }
+        else
+        {
+            Overlay(vr, "BUS VOLTAGE", "–.–– V", null, link.IsOpen ? "Waiting for readings" : "Hub not connected");
+            Overlay(ar, "TOTAL", "–.–– A", null, null);
+        }
+
         // hovering the graph reads out every line at that moment
-        if (!plot.Contains(mouse) || menu != null || tileDragging) return;
+        if (history.Count < 2 || !plot.Contains(mouse) || menu != null || tileDragging) return;
         var at = now.AddSeconds(-(plot.Right - mouse.X) / plot.Width * window);
         var hit = history.MinBy(d => Math.Abs((d.Time - at).TotalSeconds))!;
         float hx = X(hit);
@@ -864,18 +876,18 @@ public sealed class MainForm : Form
         }
         float rowH = S(18), bw = S(176), bh = rowH * (rows.Length + 1) + S(14);
         float bx = hx + S(14) + bw > plot.Right ? hx - S(14) - bw : hx + S(14);
-        var box = new RectangleF(bx, r.Y + (r.Height - bh) / 2, bw, bh);
-        Gfx.FillRound(g, new RectangleF(box.X, box.Y + S(3), box.Width, box.Height), S(10), p.Shadow);
-        Gfx.FillRound(g, box, S(10), Theme.IsDark ? Color.FromArgb(255, 44, 44, 46) : Color.White);
-        Gfx.StrokeRound(g, box, S(10), p.Line, S(1));
+        var tip = new RectangleF(bx, plot.Y + (plot.Height - bh) / 2, bw, bh);
+        Gfx.FillRound(g, new RectangleF(tip.X, tip.Y + S(3), tip.Width, tip.Height), S(10), p.Shadow);
+        Gfx.FillRound(g, tip, S(10), Theme.IsDark ? Color.FromArgb(255, 44, 44, 46) : Color.White);
+        Gfx.StrokeRound(g, tip, S(10), p.Line, S(1));
         double ago = (now - hit.Time).TotalSeconds;
-        Gfx.Text(g, ago < 1 ? "now" : $"{ago:0} s ago", F.Section, p.Subtext, new RectangleF(box.X + S(12), box.Y + S(7), bw - S(24), rowH));
+        Gfx.Text(g, ago < 1 ? "now" : $"{ago:0} s ago", F.Section, p.Subtext, new RectangleF(tip.X + S(12), tip.Y + S(7), bw - S(24), rowH));
         for (int i = 0; i < rows.Length; i++)
         {
-            float ry = box.Y + S(7) + rowH * (i + 1);
-            using (var dot = new SolidBrush(rows[i].C)) g.FillEllipse(dot, box.X + S(12), ry + rowH / 2 - S(4), S(8), S(8));
-            Gfx.Text(g, rows[i].Name, F.Caption, p.Text, new RectangleF(box.X + S(26), ry, bw - S(90), rowH));
-            Gfx.Text(g, $"{rows[i].V:0.00} {rows[i].Unit}", F.Caption, p.Text, new RectangleF(box.X + S(12), ry, bw - S(24), rowH), StringAlignment.Far);
+            float ry = tip.Y + S(7) + rowH * (i + 1);
+            using (var dot = new SolidBrush(rows[i].C)) g.FillEllipse(dot, tip.X + S(12), ry + rowH / 2 - S(4), S(8), S(8));
+            Gfx.Text(g, rows[i].Name, F.Caption, p.Text, new RectangleF(tip.X + S(26), ry, bw - S(90), rowH));
+            Gfx.Text(g, $"{rows[i].V:0.00} {rows[i].Unit}", F.Caption, p.Text, new RectangleF(tip.X + S(12), ry, bw - S(24), rowH), StringAlignment.Far);
         }
     }
 
@@ -1422,7 +1434,7 @@ public sealed class MainForm : Form
         cfg.SlideInterval = 10;
         cfg.Transitions = 0b0010_0110;
         cfg.ShakeSensitivity = 35;
-        SetStatus("COM6  ·  firmware 1.3.7  ·  16 MB storage  ·  demo", null);
+        SetStatus("COM6  ·  firmware 1.3.7  ·  16 MB storage", null);
         var rnd = new Random(3);
         var start = DateTime.Now.AddSeconds(-60);
         for (int i = 0; i <= 120; i++)

@@ -12,3 +12,7 @@ and change the hub's display, slideshow and gesture settings. No browser needed.
 <a href="https://github.com/toasty-wheeler/HubScreen/releases/latest"><b>Download the latest release</b></a><br>
 <sub>Windows 10/11 x64 · a single exe, no install or .NET runtime needed</sub>
 </p>
+
+<p align="center"><img src="docs/window.png" alt="HubScreen window"></p>
+
+<p align="center"><img src="docs/hub.gif" width="560" alt="The hub showing an image put on it with HubScreen"></p>

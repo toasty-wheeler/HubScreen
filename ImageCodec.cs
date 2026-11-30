@@ -130,6 +130,20 @@ public static class ImageCodec
         return buf;
     }
 
+    /// <summary>All frames back to back with no table (AudioX/HubX), RGB565 in the given byte order.</summary>
+    public static byte[] BuildFrames(IList<HubImage> images, bool littleEndian)
+    {
+        var buf = new byte[(long)TotalFrames(images) * FrameBytes];
+        int off = 0;
+        foreach (var img in images)
+            foreach (var f in img.Frames)
+            {
+                Encode(f, buf, off, littleEndian);
+                off += FrameBytes;
+            }
+        return buf;
+    }
+
     /// <summary>Parses album entries out of a flash dump. Stops at the first invalid entry.</summary>
     public static List<HubImage> Parse(byte[] flash)
     {
@@ -159,8 +173,8 @@ public static class ImageCodec
         return list;
     }
 
-    /// <summary>32bpp bitmap -> RGB565 big-endian.</summary>
-    public static void Encode(Bitmap bmp, byte[] dst, int at)
+    /// <summary>32bpp bitmap -> RGB565 (big-endian for the Hub Pro, little-endian for AudioX/HubX).</summary>
+    public static void Encode(Bitmap bmp, byte[] dst, int at, bool littleEndian = false)
     {
         var rect = new Rectangle(0, 0, Width, Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -175,8 +189,8 @@ public static class ImageCodec
                     int b = row[x * 4], g = row[x * 4 + 1], r = row[x * 4 + 2];
                     int v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
                     int o = at + (y * Width + x) * 2;
-                    dst[o] = (byte)(v >> 8);
-                    dst[o + 1] = (byte)v;
+                    dst[o + (littleEndian ? 1 : 0)] = (byte)(v >> 8);
+                    dst[o + (littleEndian ? 0 : 1)] = (byte)v;
                 }
             }
         }

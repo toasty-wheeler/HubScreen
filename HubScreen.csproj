@@ -10,7 +10,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>HubScreen</AssemblyName>
     <RootNamespace>HubScreen</RootNamespace>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 

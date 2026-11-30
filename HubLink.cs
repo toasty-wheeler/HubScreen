@@ -30,11 +30,129 @@ public static class Crc32
     }
 }
 
-public sealed record DeviceInfo(uint HwId, uint FwVersion, uint FlashSize)
+public sealed record DeviceInfo(uint HwId, uint FwVersion, uint FlashSize, int FrameLimit = -1)
 {
     public string FwText => $"{(FwVersion >> 16) & 0xFF}.{(FwVersion >> 8) & 0xFF}.{FwVersion & 0xFF}";
-    /// <summary>How many full-screen frames fit in external flash (same formula as the web driver).</summary>
-    public int MaxFrames => (int)Math.Max(0, ((long)FlashSize - ImageCodec.TableSize) / ImageCodec.FrameBytes);
+    /// <summary>How many full-screen frames the hub can store (reported by AudioX/HubX, computed for the Hub Pro like the web driver).</summary>
+    public int MaxFrames => FrameLimit >= 0 ? FrameLimit : (int)Math.Max(0, ((long)FlashSize - ImageCodec.TableSize) / ImageCodec.FrameBytes);
+}
+
+/// <summary>The screen hubs this app knows: HM Lab (USB VID 0xC019) and the Jadot V1 / V1 Pro.</summary>
+public enum HubModel { Pro, AudioX, HubX, Jadot }
+
+public static class HubModels
+{
+    public static string Name(this HubModel m) => m switch
+    {
+        HubModel.AudioX => "HM AudioX",
+        HubModel.HubX => "HM HubX",
+        HubModel.Jadot => "Jadot V1 Pro",
+        _ => "HM Hub Pro",
+    };
+
+    public static ushort ProductId(this HubModel m) => m switch
+    {
+        HubModel.AudioX => 0xB100,
+        HubModel.HubX => 0xB300,
+        HubModel.Jadot => 0x66AA,
+        _ => 0x0401,
+    };
+}
+
+/// <summary>What the window talks to; <see cref="HubLink"/> (Hub Pro) and <see cref="UltraLink"/> (AudioX, HubX) implement it.</summary>
+public abstract class HubDevice : IDisposable
+{
+    public abstract HubModel Model { get; }
+    public string? PortName { get; protected set; }
+    public DeviceInfo? Info { get; protected set; }
+    public abstract bool IsOpen { get; }
+    public abstract bool Busy { get; }
+    /// <summary>The Hub Pro can send its album back; the AudioX/HubX cannot.</summary>
+    public virtual bool CanReadBack => false;
+    /// <summary>Only the Hub Pro streams voltage and current to the PC.</summary>
+    public virtual bool ReportsPower => false;
+    public virtual bool CanClear => true;
+    public virtual bool CanFactoryReset => true;
+
+    public event Action<DeviceInfo>? InfoReceived;
+    public event Action<byte[]>? ConfigReceived;
+    public event Action? ConfigRequested;
+    public event Action<PowerReading>? PowerReceived;
+    public event Action<string>? LogLine;
+    public event Action? Disconnected;
+    /// <summary>(stage, percent) where stage is "erase", "write", "read".</summary>
+    public event Action<string, double>? FlashProgress;
+    public event Action? UploadFinished;
+    public event Action<string>? UploadFailed;
+    public event Action<byte[]>? ReadBackFinished;
+
+    protected void RaiseInfo(DeviceInfo i) => InfoReceived?.Invoke(i);
+    protected void RaiseConfig(byte[] b) => ConfigReceived?.Invoke(b);
+    protected void RaiseConfigRequested() => ConfigRequested?.Invoke();
+    protected void RaisePower(PowerReading r) => PowerReceived?.Invoke(r);
+    protected void Log(string s) => LogLine?.Invoke(s);
+    protected void RaiseDisconnected() => Disconnected?.Invoke();
+    protected void RaiseProgress(string stage, double pct) => FlashProgress?.Invoke(stage, pct);
+    protected void RaiseUploadFinished() => UploadFinished?.Invoke();
+    protected void RaiseUploadFailed(string why) => UploadFailed?.Invoke(why);
+    protected void RaiseReadBack(byte[] b) => ReadBackFinished?.Invoke(b);
+
+    public abstract void Open(string portName);
+    public abstract void Close();
+    public void Dispose() => Close();
+    public abstract void RequestConfig();
+    public abstract void SendConfig(byte[] cfg);
+    public abstract void FactoryReset();
+    public abstract void ClearAlbum();
+    public virtual void StartReadBack() => throw new NotSupportedException($"The {Model.Name()} can't send its images back.");
+    /// <summary>Starts writing the album; returns the number of bytes being sent. Throws InvalidOperationException when it doesn't fit.</summary>
+    public abstract int WriteAlbum(IList<HubImage> album, int frameIntervalMs);
+
+    /// <summary>Finds a connected hub: an HM hub's COM port from the USB enumeration in the registry, or a Jadot screen's WinUSB path.</summary>
+    public static (string Port, HubModel Model)? Find()
+    {
+        try { if (JadotLink.FindPath() is string jadot) return (jadot, HubModel.Jadot); } catch { }
+        var present = new HashSet<string>(SerialPort.GetPortNames(), StringComparer.OrdinalIgnoreCase);
+        using var usb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
+        if (usb == null) return null;
+        foreach (var devName in usb.GetSubKeyNames())
+        {
+            foreach (HubModel m in Enum.GetValues(typeof(HubModel)))
+            {
+                if (m == HubModel.Jadot) continue;
+                if (!devName.StartsWith($"VID_C019&PID_{m.ProductId():X4}", StringComparison.OrdinalIgnoreCase)) continue;
+                using var dev = usb.OpenSubKey(devName);
+                if (dev == null) continue;
+                foreach (var inst in dev.GetSubKeyNames())
+                {
+                    using var p = dev.OpenSubKey(inst + @"\Device Parameters");
+                    if (p?.GetValue("PortName") is string name && present.Contains(name)) return (name, m);
+                }
+            }
+        }
+        return null;
+    }
+
+    public static HubDevice Create(HubModel m) => m switch
+    {
+        HubModel.Pro => new HubLink(),
+        HubModel.Jadot => new JadotLink(),
+        _ => new UltraLink(m),
+    };
+
+    protected static SerialPort OpenPort(string portName)
+    {
+        var sp = new SerialPort(portName, 115200, Parity.None, 8, StopBits.One)
+        {
+            DtrEnable = true,
+            RtsEnable = true,
+            ReadBufferSize = 65536,
+            WriteBufferSize = 65536,
+            WriteTimeout = 2000,
+        };
+        sp.Open();
+        return sp;
+    }
 }
 
 /// <summary>One power sample: bus voltage and the current on each downstream port.</summary>
@@ -48,8 +166,12 @@ public sealed record PowerReading(DateTime Time, double Volts, double UpperC, do
 /// directions is a fixed 256-byte frame: [cmd][251-byte payload][CRC32 of bytes 0..251, LE].
 /// Events are raised on a background thread.
 /// </summary>
-public sealed class HubLink : IDisposable
+public sealed class HubLink : HubDevice
 {
+    public override HubModel Model => HubModel.Pro;
+    public override bool CanReadBack => true;
+    public override bool ReportsPower => true;
+
     public const int FrameSize = 256;
     public const int PayloadSize = FrameSize - 5;
     const int ChunkData = 240;              // config transfer chunk size used by the web driver
@@ -74,56 +196,14 @@ public sealed class HubLink : IDisposable
     byte[]? uploadData;
     byte[]? readBack;
 
-    public string? PortName { get; private set; }
-    public DeviceInfo? Info { get; private set; }
-    public bool IsOpen => port?.IsOpen == true;
-    public bool Busy => uploadData != null || readBack != null;
+    public override bool IsOpen => port?.IsOpen == true;
+    public override bool Busy => uploadData != null || readBack != null;
 
-    public event Action<DeviceInfo>? InfoReceived;
-    public event Action<byte[]>? ConfigReceived;
-    public event Action? ConfigRequested;
-    public event Action<PowerReading>? PowerReceived;
-    public event Action<string>? LogLine;
-    public event Action? Disconnected;
-    /// <summary>(stage, percent) where stage is "erase", "write", "read".</summary>
-    public event Action<string, double>? FlashProgress;
-    public event Action? UploadFinished;
-    public event Action<byte[]>? ReadBackFinished;
-
-    /// <summary>Finds the hub's COM port from the USB enumeration in the registry.</summary>
-    public static string? FindPort()
-    {
-        var present = new HashSet<string>(SerialPort.GetPortNames(), StringComparer.OrdinalIgnoreCase);
-        using var usb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
-        if (usb == null) return null;
-        foreach (var devName in usb.GetSubKeyNames())
-        {
-            if (!devName.StartsWith("VID_C019&PID_0401", StringComparison.OrdinalIgnoreCase)) continue;
-            using var dev = usb.OpenSubKey(devName);
-            if (dev == null) continue;
-            foreach (var inst in dev.GetSubKeyNames())
-            {
-                using var p = dev.OpenSubKey(inst + @"\Device Parameters");
-                if (p?.GetValue("PortName") is string name && present.Contains(name)) return name;
-            }
-        }
-        return null;
-    }
-
-    public void Open(string portName)
+    public override void Open(string portName)
     {
         Close();
         closing = false;
-        var sp = new SerialPort(portName, 115200, Parity.None, 8, StopBits.One)
-        {
-            DtrEnable = true,
-            RtsEnable = true,
-            ReadBufferSize = 65536,
-            WriteBufferSize = 65536,
-            WriteTimeout = 2000,
-        };
-        sp.Open();
-        port = sp;
+        port = OpenPort(portName);
         PortName = portName;
         Info = null;
         cfgLen = 0;
@@ -133,7 +213,7 @@ public sealed class HubLink : IDisposable
         RequestInfo();
     }
 
-    public void Close()
+    public override void Close()
     {
         closing = true;
         var sp = port;
@@ -144,7 +224,6 @@ public sealed class HubLink : IDisposable
         sp?.Dispose();
     }
 
-    public void Dispose() => Close();
 
     // ---------- sending ----------
 
@@ -169,11 +248,11 @@ public sealed class HubLink : IDisposable
     }
 
     public void RequestInfo() => Send(CmdInfo, Payload());
-    public void RequestConfig() => Send(CmdConfig, Payload(1));
-    public void FactoryReset() => Send(CmdFactoryReset, Payload());
+    public override void RequestConfig() => Send(CmdConfig, Payload(1));
+    public override void FactoryReset() => Send(CmdFactoryReset, Payload());
 
     /// <summary>Writes the 24-byte settings block (sent as chunked transfer with trailing CRC).</summary>
-    public void SendConfig(byte[] cfg)
+    public override void SendConfig(byte[] cfg)
     {
         var data = new byte[cfg.Length + 4];
         cfg.CopyTo(data, 0);
@@ -189,6 +268,14 @@ public sealed class HubLink : IDisposable
         }
     }
 
+    public override int WriteAlbum(IList<HubImage> album, int frameIntervalMs)
+    {
+        if (Info == null) throw new InvalidOperationException("Device info not received yet.");
+        var data = ImageCodec.Build(album, Info.FlashSize);
+        StartUpload(data);
+        return data.Length;
+    }
+
     /// <summary>Starts writing an album image to the hub flash. The hub erases, then pulls chunks.</summary>
     public void StartUpload(byte[] flashImage)
     {
@@ -199,10 +286,10 @@ public sealed class HubLink : IDisposable
     }
 
     /// <summary>Erases all album images on the hub.</summary>
-    public void ClearAlbum() => Send(CmdFlash, Payload(3));
+    public override void ClearAlbum() => Send(CmdFlash, Payload(3));
 
     /// <summary>Reads the whole album flash back from the hub.</summary>
-    public void StartReadBack()
+    public override void StartReadBack()
     {
         if (Busy) throw new InvalidOperationException("Another flash operation is running.");
         if (Info == null) throw new InvalidOperationException("Device info not received yet.");
@@ -234,11 +321,11 @@ public sealed class HubLink : IDisposable
                     {
                         acc.RemoveRange(0, FrameSize);
                         try { Handle(frame); }
-                        catch (Exception ex) { LogLine?.Invoke("handler error: " + ex.Message); }
+                        catch (Exception ex) { Log("handler error: " + ex.Message); }
                     }
                     else
                     {
-                        if (!warnedSync) { LogLine?.Invoke("frame CRC mismatch, resyncing"); warnedSync = true; }
+                        if (!warnedSync) { Log("frame CRC mismatch, resyncing"); warnedSync = true; }
                         acc.RemoveAt(0);
                     }
                 }
@@ -246,13 +333,13 @@ public sealed class HubLink : IDisposable
         }
         catch (Exception ex) when (!closing)
         {
-            LogLine?.Invoke("serial read failed: " + ex.Message);
+            Log("serial read failed: " + ex.Message);
         }
         catch { }
         if (!closing)
         {
             Close();
-            Disconnected?.Invoke();
+            RaiseDisconnected();
         }
     }
 
@@ -265,11 +352,11 @@ public sealed class HubLink : IDisposable
         {
             case CmdInfo:
                 Info = new DeviceInfo(U32(t, 1), U32(t, 5), U32(t, 9));
-                InfoReceived?.Invoke(Info);
+                RaiseInfo(Info);
                 break;
 
             case CmdConfig:
-                if (t[1] == 1) { ConfigRequested?.Invoke(); break; }
+                if (t[1] == 1) { RaiseConfigRequested(); break; }
                 if (t[1] == 2)
                 {
                     // device -> host chunk: [3][2][total][index][len u16][data...]
@@ -284,8 +371,8 @@ public sealed class HubLink : IDisposable
                         Array.Copy(cfgBuf, body, body.Length);
                         uint crc = BitConverter.ToUInt32(cfgBuf, cfgLen - 4);
                         cfgLen = 0;
-                        if (crc == Crc32.Compute(body)) ConfigReceived?.Invoke(body);
-                        else LogLine?.Invoke("config CRC mismatch");
+                        if (crc == Crc32.Compute(body)) RaiseConfig(body);
+                        else Log("config CRC mismatch");
                     }
                 }
                 break;
@@ -295,17 +382,17 @@ public sealed class HubLink : IDisposable
                 break;
 
             case CmdPower:
-                PowerReceived?.Invoke(new PowerReading(DateTime.Now,
+                RaisePower(new PowerReading(DateTime.Now,
                     U16(t, 1) / 1000.0, U16(t, 3) / 1000.0, U16(t, 5) / 1000.0, U16(t, 7) / 1000.0));
                 break;
 
             case CmdLog:
                 int n = Math.Min((int)t[1], PayloadSize - 1);
-                LogLine?.Invoke("hub: " + System.Text.Encoding.ASCII.GetString(t, 2, n).TrimEnd('\0', '\r', '\n'));
+                Log("hub: " + System.Text.Encoding.ASCII.GetString(t, 2, n).TrimEnd('\0', '\r', '\n'));
                 break;
 
             default:
-                LogLine?.Invoke($"unhandled frame cmd={t[0]} sub={t[1]}");
+                Log($"unhandled frame cmd={t[0]} sub={t[1]}");
                 break;
         }
     }
@@ -315,29 +402,29 @@ public sealed class HubLink : IDisposable
         switch (t[1])
         {
             case 1: // status
-                if (t[2] == 2) FlashProgress?.Invoke("erase", t[3]);
+                if (t[2] == 2) RaiseProgress("erase", t[3]);
                 else if (t[2] == 4)
                 {
-                    if (uploadData != null) { uploadData = null; UploadFinished?.Invoke(); }
+                    if (uploadData != null) { uploadData = null; RaiseUploadFinished(); }
                 }
-                else LogLine?.Invoke($"flash status {t[2]} {t[3]}");
+                else Log($"flash status {t[2]} {t[3]}");
                 break;
 
             case 2: // hub requests a chunk of the upload
             {
                 var data = uploadData;
-                if (data == null) { LogLine?.Invoke("hub asked for upload data but none pending"); break; }
+                if (data == null) { Log("hub asked for upload data but none pending"); break; }
                 int off = (int)U32(t, 2), len = U16(t, 6);
                 len = Compat.Clamp(Math.Min(len, data.Length - off), 0, PayloadSize - 7);
                 var p = Payload(2, (byte)off, (byte)(off >> 8), (byte)(off >> 16), (byte)(off >> 24), (byte)len, (byte)(len >> 8));
                 Array.Copy(data, off, p, 7, len);
                 Send(CmdFlash, p);
                 double pct = 100.0 * (off + len) / data.Length;
-                FlashProgress?.Invoke("write", pct);
+                RaiseProgress("write", pct);
                 if (off + len >= data.Length)
                 {
                     uploadData = null;
-                    UploadFinished?.Invoke();
+                    RaiseUploadFinished();
                 }
                 break;
             }
@@ -348,7 +435,7 @@ public sealed class HubLink : IDisposable
                 if (rb == null) break;
                 int off = (int)U32(t, 2), len = U16(t, 6);
                 if (off >= 0 && len <= PayloadSize - 7 && off + len <= rb.Length) Array.Copy(t, 8, rb, off, len);
-                FlashProgress?.Invoke("read", 100.0 * (off + len) / rb.Length);
+                RaiseProgress("read", 100.0 * (off + len) / rb.Length);
                 break;
             }
 
@@ -356,7 +443,7 @@ public sealed class HubLink : IDisposable
             {
                 var rb = readBack;
                 readBack = null;
-                if (rb != null) ReadBackFinished?.Invoke(rb);
+                if (rb != null) RaiseReadBack(rb);
                 break;
             }
         }

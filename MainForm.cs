@@ -18,9 +18,20 @@ public sealed class MainForm : Form
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string AppKey = @"Software\HubScreen";
 
-    readonly HubLink link = new();
+    HubDevice link = new HubLink();
     HubConfig cfg = new();
+    UltraConfig? ucfg;              // AudioX / HubX settings
+    int ultraPage, ultraPages;      // page on the AudioX/HubX screen and which pages it offers
+    UltraSim? sim;                  // pretend AudioX/HubX for the self-test
     bool cfgLoaded;
+    bool IsUltra => link is UltraLink;
+    JadotConfig? jcfg;              // Jadot V1 Pro display settings
+    JadotSim? jsim;                 // pretend Jadot screen for the self-test
+    int jadotStillSecs = 5;         // how long a still image stays up on the Jadot screen
+    bool IsJadot => link is JadotLink;
+    /// <summary>Hubs that store the album as one animation instead of separate images.</summary>
+    bool OneAnimation => IsUltra || IsJadot;
+    UltraConfig U => ucfg ?? UltraConfig.Blank();
 
     readonly System.Windows.Forms.Timer connectTimer = new() { Interval = 2000 };
     readonly System.Windows.Forms.Timer sendTimer = new() { Interval = 250 };
@@ -126,15 +137,7 @@ public sealed class MainForm : Form
         tray.ContextMenuStrip = trayMenu;
         tray.DoubleClick += (_, _) => RestoreFromTray();
 
-        link.InfoReceived += i => Ui(() => OnInfo(i));
-        link.ConfigReceived += b => Ui(() => OnConfig(b));
-        link.ConfigRequested += () => Ui(() => { if (cfgLoaded) SendConfigNow(); });
-        link.PowerReceived += r => Ui(() => OnPower(r));
-        link.LogLine += s => Ui(() => AddLog(s));
-        link.Disconnected += () => Ui(OnDisconnected);
-        link.FlashProgress += (stage, pct) => Ui(() => OnFlashProgress(stage, pct));
-        link.UploadFinished += () => Ui(() => SetOp("Album written to the hub", 100, 4));
-        link.ReadBackFinished += data => Ui(() => OnReadBack(data));
+        Attach(link);
 
         connectTimer.Tick += (_, _) => TryConnect();
         sendTimer.Tick += (_, _) => { sendTimer.Stop(); SendConfigNow(); };
@@ -144,6 +147,54 @@ public sealed class MainForm : Form
     }
 
     float S(double v) => (float)(v * scale);
+
+    void Attach(HubDevice d)
+    {
+        d.InfoReceived += i => Ui(() => OnInfo(i));
+        d.ConfigReceived += b => Ui(() => OnConfig(b));
+        d.ConfigRequested += () => Ui(() => { if (cfgLoaded) SendConfigNow(); });
+        d.PowerReceived += r => Ui(() => OnPower(r));
+        d.LogLine += s => Ui(() => AddLog(s));
+        d.Disconnected += () => Ui(OnDisconnected);
+        d.FlashProgress += (stage, pct) => Ui(() => OnFlashProgress(stage, pct));
+        d.UploadFinished += () => Ui(OnUploadFinished);
+        d.UploadFailed += why => Ui(() => SetOp("Write failed: " + why, -1, 6));
+        d.ReadBackFinished += data => Ui(() => OnReadBack(data));
+        if (d is UltraLink u)
+            u.PageReceived += (cur, mask) => Ui(() =>
+            {
+                ultraPage = cur;
+                ultraPages = mask;
+                if (ucfg != null && cur >= 2) ucfg.CurrentPage = cur;
+                Invalidate();
+            });
+    }
+
+    /// <summary>Swaps the link when a different kind of hub is plugged in.</summary>
+    void UseModel(HubModel model)
+    {
+        if (link.Model == model) return;
+        link.Close();
+        link = HubDevice.Create(model);
+        Attach(link);
+        cfgLoaded = false;
+        ucfg = null;
+        jcfg = null;
+        ultraPages = 0;
+        if (settingsTab > 2) settingsTab = 0;
+        Invalidate();
+    }
+
+    void OnUploadFinished()
+    {
+        if (ucfg != null && IsUltra)
+        {
+            // as the web driver does: the settings remember the animation's length
+            ucfg.GifFrames = ImageCodec.TotalFrames(album);
+            SendConfigNow();
+        }
+        SetOp(OneAnimation ? "Animation written to the hub" : "Album written to the hub", 100, 4);
+    }
 
     // ================= window plumbing =================
 
@@ -227,6 +278,20 @@ public sealed class MainForm : Form
     {
         base.OnShown(e);
         if (demo) StartDemo();
+        else if (selfTest != null && Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_ULTRA") is { Length: > 0 } simName)
+        {
+            var model = simName.Equals("hubx", StringComparison.OrdinalIgnoreCase) ? HubModel.HubX : HubModel.AudioX;
+            UseModel(model);
+            var (a, b) = PipeStream.Pair();
+            sim = new UltraSim(b, model);
+            ((UltraLink)link).Start(a, "COM5");
+        }
+        else if (selfTest != null && Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_JADOT") is { Length: > 0 })
+        {
+            UseModel(HubModel.Jadot);
+            jsim = new JadotSim();
+            ((JadotLink)link).Start(jsim, "USB");
+        }
         else { TryConnect(); connectTimer.Start(); }
         if (startHidden) BeginInvoke(Hide);
         if (selfTest != null) _ = RunSelfTest();
@@ -486,7 +551,7 @@ public sealed class MainForm : Form
         g.TranslateTransform(m - S(3), y - S(4));
         IconArt.Draw(g, S(36), shadow: false);
         g.Restore(st);
-        string title = connected ? "HM Hub" : "Searching" + new string('.', DotPhase());
+        string title = connected ? link.Model.Name() : "Searching" + new string('.', DotPhase());
         Gfx.Text(g, title, F.Title, p.Text, new RectangleF(m + S(40), y, S(300), S(28)));
         Gfx.Text(g, statusText, F.Caption, statusColor ?? p.Subtext, new RectangleF(m + S(40), y + S(28), w * 0.45f, S(20)));
 
@@ -591,7 +656,7 @@ public sealed class MainForm : Form
     void DrawFolder(Graphics g, RectangleF r)
     {
         var p = Theme.P;
-        float tabH = S(36), tabW = S(250);
+        float tabH = S(36), tabW = S(OneAnimation ? 300 : 250);
         using (var path = FolderPath(r, tabW, tabH, S(12)))
         {
             using var shadow = new SolidBrush(Theme.WithAlpha(p.Shadow, p.Shadow.A / 2));
@@ -610,6 +675,7 @@ public sealed class MainForm : Form
         Gfx.Text(g, "Album", F.Body, p.Text, new RectangleF(r.X + S(42), r.Y, S(60), tabH));
         int frames = ImageCodec.TotalFrames(album);
         string count = album.Count == 0 ? "empty" : $"{album.Count} image{(album.Count == 1 ? "" : "s")} · {frames} frame{(frames == 1 ? "" : "s")}";
+        if (OneAnimation && album.Count > 0) count = $"{album.Count} image{(album.Count == 1 ? "" : "s")} as one animation";
         Gfx.Text(g, count, F.Caption, p.Subtext, new RectangleF(r.X + S(98), r.Y, tabW - S(104), tabH));
 
         var body = new RectangleF(r.X, r.Y + tabH, r.Width, r.Height - tabH);
@@ -763,9 +829,9 @@ public sealed class MainForm : Form
         float bh = S(36), y = r.Y + (r.Height - bh) / 2, x = r.X;
         Button(g, new RectangleF(x, y, S(136), bh), "Write to hub", true, ready, WriteAlbum);
         x += S(136) + S(10);
-        Button(g, new RectangleF(x, y, S(118), bh), "Read back", false, ready, StartReadBack);
+        Button(g, new RectangleF(x, y, S(118), bh), "Read back", false, ready && (link.CanReadBack || demo), StartReadBack);
         x += S(118) + S(10);
-        Button(g, new RectangleF(x, y, S(118), bh), "Clear hub", false, ready, ClearHub);
+        Button(g, new RectangleF(x, y, S(118), bh), "Clear hub", false, ready && link.CanClear, ClearHub);
 
         float rw = Math.Min(S(320), r.Right - x - S(118) - S(20));
         if (rw < S(120)) return;
@@ -805,6 +871,18 @@ public sealed class MainForm : Form
     void DrawPower(Graphics g, RectangleF r)
     {
         Gfx.FillRound(g, r, S(12), Theme.P.Card);
+        if (link.IsOpen && !link.ReportsPower && !demo)
+        {
+            // the AudioX/HubX show power on their own screen but don't send it to the PC
+            var p = Theme.P;
+            Gfx.Text(g, "POWER", F.Section, p.Subtext, new RectangleF(r.X + S(20), r.Y + S(16), S(200), S(20)));
+            Gfx.Text(g, IsJadot ? $"The {link.Model.Name()} doesn't send power readings to the PC."
+                    : $"The {link.Model.Name()} shows voltage and current on its own Power page.", F.Body, p.Text,
+                new RectangleF(r.X, r.Y + r.Height / 2 - S(22), r.Width, S(24)), StringAlignment.Center);
+            Gfx.Text(g, IsJadot ? "So there's no graph here." : "It doesn't send the readings to the PC, so there's no graph here. Use \"Showing now\" to switch to it.", F.Caption, p.Subtext,
+                new RectangleF(r.X, r.Y + r.Height / 2 + S(4), r.Width, S(20)), StringAlignment.Center);
+            return;
+        }
         DrawChart(g, RectangleF.Inflate(r, -S(16), -S(14)), history.Count > 0 ? history[^1] : null);
     }
 
@@ -886,7 +964,7 @@ public sealed class MainForm : Form
         }
         else
         {
-            Overlay(vr, "BUS VOLTAGE", "–.–– V", null, link.IsOpen ? "Waiting for readings" : "Hub not connected");
+            Overlay(vr, "BUS VOLTAGE", "–.–– V", null, !link.IsOpen ? "Hub not connected" : "Waiting for readings");
             Overlay(ar, "TOTAL", "–.–– A", null, null);
         }
 
@@ -934,7 +1012,7 @@ public sealed class MainForm : Form
     {
         var p = Theme.P;
         var tabRect = new RectangleF(col.X, col.Y, col.Width, S(34));
-        Segmented(g, tabRect, ["Display", "Slideshow", "Gestures"], settingsTab,
+        Segmented(g, tabRect, OneAnimation ? ["Display", "Animation", "Hub"] : ["Display", "Slideshow", "Gestures"], settingsTab,
                   v => { settingsTab = v; settingsScroll = 0; }, true, config: false);
 
         var view = new RectangleF(col.X, tabRect.Bottom + S(14), col.Width, col.Bottom - tabRect.Bottom - S(14));
@@ -944,7 +1022,9 @@ public sealed class MainForm : Form
         var state = g.Save();
         g.SetClip(new RectangleF(view.X - S(4), view.Y, view.Width + S(8), view.Height));
         float y0 = view.Y - settingsScroll, y = y0, x = view.X, w = view.Width;
-        switch (settingsTab)
+        if (IsUltra) DrawUltraSettings(g, ref y, x, w);
+        else if (IsJadot) DrawJadotSettings(g, ref y, x, w);
+        else switch (settingsTab)
         {
             case 0:
                 Group(g, ref y, x, w, "SCREEN",
@@ -1023,6 +1103,88 @@ public sealed class MainForm : Form
             yy += S(rows[i].H);
         }
         y = yy + S(20);
+    }
+
+    // ---- AudioX / HubX settings (a different, smaller set than the Hub Pro's)
+
+    void DrawUltraSettings(Graphics g, ref float y, float x, float w)
+    {
+        bool live = cfgLoaded && ucfg != null;
+        var u = U;
+        switch (settingsTab)
+        {
+            case 0:
+                Group(g, ref y, x, w, "SCREEN",
+                    (SliderRowH, r => SliderRow(g, r, "Brightness", 30, 90, u.Brightness, v => u.Brightness = v, v => $"{v}%", live)),
+                    (RowH, r => ToggleRow(g, r, "follow", "Follow the PC", "Screen sleeps with the computer", u.ScreenFollowsPc,
+                        v => u.ScreenFollowsPc = v, live)),
+                    (RowH, r => ToggleRow(g, r, "glitch", "Cyberpunk effect", "Glitchy look on the hub's pages", u.Glitch, v => u.Glitch = v, live)));
+                var pages = UltraLink.Pages.Where(pg => ultraPages == 0 || (ultraPages & (1 << pg.Id)) != 0).ToArray();
+                int cur = Array.FindIndex(pages, pg => pg.Id == ultraPage);
+                var rows = new List<(float, Action<RectangleF>)>
+                {
+                    (RowH, r => DropdownRow(g, r, "Showing now", "Switch the hub's screen", pages.Select(pg => pg.Name).ToArray(), Math.Max(0, cur), v =>
+                    {
+                        try { ((UltraLink)link).ShowPage(pages[v].Id); ultraPage = pages[v].Id; u.CurrentPage = pages[v].Id; }
+                        catch (Exception ex) { AddLog("page switch failed: " + ex.Message); }
+                    }, live && ultraPages != 0)),
+                };
+                if (link.Model == HubModel.AudioX)
+                    rows.Add((RowH, r => DropdownRow(g, r, "Power page", "Look of the readings", ["AudioX original", "HubX style"], u.PowerStyle, v => u.PowerStyle = v, live)));
+                if (link.Model == HubModel.HubX)
+                    rows.Add((RowH, r => ToggleRow(g, r, "tilt", "Tilt to change page", "Tip the hub sideways and back", u.TiltSwitching, v => u.TiltSwitching = v, live)));
+                Group(g, ref y, x, w, "PAGES", rows.ToArray());
+                break;
+            case 1:
+                Group(g, ref y, x, w, "ANIMATION",
+                    (SliderRowH, r => SliderRow(g, r, "Time per frame", 20, 2000, u.GifInterval, v => u.GifInterval = v,
+                        v => v >= 1000 ? $"{v / 1000.0:0.0#} s" : $"{v} ms", live)));
+                Group(g, ref y, x, w, "ADDING IMAGES",
+                    (RowH, r => ToggleRow(g, r, "fill", "Crop to fill", cfg.AlbumFill != 0 ? "Edges are cut off" : "Black bars keep the whole image",
+                        cfg.AlbumFill != 0, v => cfg.AlbumFill = (byte)(v ? 1 : 0), true)),
+                    (RowH, r => ToggleRow(g, r, "trim", "Trim long GIFs", "Drop frames that don't fit", cfg.AlbumTrimFrames != 0,
+                        v => cfg.AlbumTrimFrames = (byte)(v ? 1 : 0), true)));
+                break;
+            default:
+                Group(g, ref y, x, w, "HUB",
+                    (56f, r =>
+                    {
+                        float bw = (r.Width - S(16) * 2 - S(10)) / 2;
+                        Button(g, new RectangleF(r.X + S(16), r.Y + S(11), bw, S(34)), "Factory reset", false, live, FactoryReset);
+                        Button(g, new RectangleF(r.X + S(16) + bw + S(10), r.Y + S(11), bw, S(34)), "Copy log", false, true, CopyLog);
+                    }));
+                break;
+        }
+    }
+
+    // ---- Jadot V1 Pro settings: brightness, orientation and sleep are what its firmware takes from the PC
+
+    void DrawJadotSettings(Graphics g, ref float y, float x, float w)
+    {
+        bool live = cfgLoaded && jcfg != null;
+        var j = jcfg ?? new JadotConfig { Brightness = 180 };
+        switch (settingsTab)
+        {
+            case 0:
+                Group(g, ref y, x, w, "SCREEN",
+                    (SliderRowH, r => SliderRow(g, r, "Brightness", 0, 255, j.Brightness, v => j.Brightness = v, v => $"{v * 100 / 255}%", live)),
+                    (RowH, r => ChoiceRow(g, r, "Orientation", "Turn the picture", ["0°", "90°", "180°", "270°"], j.Rotation, v => j.Rotation = v, live, S(170))),
+                    (RowH, r => ToggleRow(g, r, "follow", "Follow the PC", "Screen sleeps with the computer", j.FollowPc, v => j.FollowPc = v, live)));
+                break;
+            case 1:
+                Group(g, ref y, x, w, "ANIMATION",
+                    (SliderRowH, r => SliderRow(g, r, "Time per image", 1, 60, jadotStillSecs, v => jadotStillSecs = v, v => $"{v} s", true)));
+                Group(g, ref y, x, w, "ADDING IMAGES",
+                    (RowH, r => ToggleRow(g, r, "fill", "Crop to fill", cfg.AlbumFill != 0 ? "Edges are cut off" : "Black bars keep the whole image",
+                        cfg.AlbumFill != 0, v => cfg.AlbumFill = (byte)(v ? 1 : 0), true)),
+                    (RowH, r => ToggleRow(g, r, "trim", "Trim long GIFs", "Drop frames that don't fit", cfg.AlbumTrimFrames != 0,
+                        v => cfg.AlbumTrimFrames = (byte)(v ? 1 : 0), true)));
+                break;
+            default:
+                Group(g, ref y, x, w, "HUB",
+                    (56f, r => Button(g, new RectangleF(r.X + S(16), r.Y + S(11), r.Width - S(32), S(34)), "Copy log", false, true, CopyLog)));
+                break;
+        }
     }
 
     void ConfigEdited()
@@ -1273,7 +1435,9 @@ public sealed class MainForm : Form
                 int maxFrames = 0;
                 if (cfg.AlbumTrimFrames != 0 && MaxFrames > 0)
                     maxFrames = Math.Max(1, MaxFrames - ImageCodec.TotalFrames(album));
-                album.Add(ImageCodec.Load(f, cfg.AlbumFill != 0, maxFrames));
+                var img = ImageCodec.Load(f, cfg.AlbumFill != 0, maxFrames);
+                if (IsUltra && ucfg != null && album.Count == 0 && img.Frames.Count > 1) ucfg.GifInterval = img.DelayMs;
+                album.Add(img);
             }
             catch (Exception ex) { errors.AppendLine($"{Path.GetFileName(f)}: {ex.Message}"); }
         }
@@ -1288,16 +1452,18 @@ public sealed class MainForm : Form
     void WriteAlbum()
     {
         if (link.Info == null) return;
-        byte[] data;
-        try { data = ImageCodec.Build(album, link.Info.FlashSize); }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Album too large", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-        if (album.Count == 0 &&
+        if (!OneAnimation && album.Count == 0 && selfTest == null &&
             MessageBox.Show(this, "The album is empty, so this removes every image from the hub. Continue?", "Write empty album",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         try
         {
-            link.StartUpload(data);
-            SetOp($"Starting write ({data.Length / 1024} KB)", 0);
+            int bytes = link.WriteAlbum(album, IsJadot ? jadotStillSecs * 1000 : U.GifInterval);
+            SetOp($"Starting write ({bytes / 1024} KB)", 0);
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (selfTest != null) AddLog("write refused: " + ex.Message);
+            else MessageBox.Show(this, ex.Message, "Can't write to the hub", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch (Exception ex) { SetOp("Write failed: " + ex.Message, -1, 6); }
     }
@@ -1317,7 +1483,7 @@ public sealed class MainForm : Form
     void ClearHub()
     {
         if (link.Info == null) return;
-        if (MessageBox.Show(this, "Erase every image stored on the hub?", "Clear hub",
+        if (MessageBox.Show(this, IsUltra ? "Erase the animation stored on the hub?" : "Erase every image stored on the hub?", "Clear hub",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
         try
         {
@@ -1375,35 +1541,38 @@ public sealed class MainForm : Form
     void SendConfigNow()
     {
         if (!link.IsOpen || !cfgLoaded) return;
-        try { link.SendConfig(cfg.Pack()); }
+        try { link.SendConfig(IsUltra ? U.Pack() : IsJadot ? (jcfg ?? new JadotConfig()).Pack() : cfg.Pack()); }
         catch (Exception ex) { AddLog("send config failed: " + ex.Message); }
     }
 
     void TryConnect()
     {
         if (link.IsOpen) return;
-        var port = HubLink.FindPort();
-        if (port == null)
+        var found = HubDevice.Find();
+        if (found == null)
         {
             SetStatus("Plug in the hub", null);
             return;
         }
+        var (port, model) = found.Value;
+        UseModel(model);
         try
         {
             link.Open(port);
             lastConnectError = null;
-            SetStatus($"{port}  ·  connecting", null);
+            SetStatus($"{link.PortName}  ·  connecting", null);
             AddLog($"opened {port}");
         }
         catch (UnauthorizedAccessException)
         {
-            SetStatus($"{port} is in use by another app (close the hmlab.tech tab)", Theme.Orange);
+            SetStatus(model == HubModel.Jadot ? "The Jadot screen is in use by another app (close the jadot.cn tab and desktop tool)"
+                : $"{port} is in use by another app (close the hmlab.tech tab)", Theme.Orange);
             if (lastConnectError != "busy") AddLog($"{port} busy");
             lastConnectError = "busy";
         }
         catch (Exception ex)
         {
-            SetStatus($"{port}: {ex.Message}", Theme.Red);
+            SetStatus($"{(model == HubModel.Jadot ? "Jadot screen" : port)}: {ex.Message}", Theme.Red);
             if (lastConnectError != ex.Message) AddLog("open failed: " + ex.Message);
             lastConnectError = ex.Message;
         }
@@ -1419,8 +1588,15 @@ public sealed class MainForm : Form
 
     void OnInfo(DeviceInfo info)
     {
-        string note = info.FwVersion == 0x010307 ? "" : "  ·  web driver expects 1.3.7";
-        SetStatus($"{link.PortName}  ·  firmware {info.FwText}  ·  {info.FlashSize / (1024 * 1024)} MB storage{note}", null);
+        if (link is UltraLink { State: 1 })
+        {
+            SetStatus($"{link.PortName}  ·  the hub is waiting for a firmware update: run the hmlab.tech driver once", Theme.Orange);
+            AddLog($"hw_id=0x{info.HwId:X8} fw={info.FwText} in firmware update mode");
+            return;
+        }
+        string note = link is HubLink && info.FwVersion != 0x010307 ? "  ·  web driver expects 1.3.7"
+            : link is JadotLink { Board: { } b } ? $"  ·  {b.Variant} board, up to {b.MaxFrames} frames" : "";
+        SetStatus($"{link.PortName}  ·  firmware {info.FwText}  ·  {Math.Round(info.FlashSize / 1048576.0)} MB storage{note}", null);
         AddLog($"hw_id=0x{info.HwId:X8} fw={info.FwText} flash={info.FlashSize} maxFrames={info.MaxFrames}");
         try { link.RequestConfig(); } catch (Exception ex) { AddLog("config request failed: " + ex.Message); }
     }
@@ -1429,7 +1605,9 @@ public sealed class MainForm : Form
     {
         try
         {
-            cfg = HubConfig.Unpack(body);
+            if (IsUltra) ucfg = UltraConfig.Unpack(body);
+            else if (IsJadot) jcfg = JadotConfig.Unpack(body);
+            else cfg = HubConfig.Unpack(body);
             cfgLoaded = true;
             AddLog("config: " + Compat.Hex(body));
             Invalidate();
@@ -1451,6 +1629,7 @@ public sealed class MainForm : Form
     void OnDisconnected()
     {
         cfgLoaded = false;
+        ultraPages = 0;
         SetStatus("Hub disconnected", Theme.Orange);
         AddLog("disconnected");
         if (opPct >= 0 && opText.Length > 0) SetOp("Interrupted, the hub was disconnected", -1, 6);
@@ -1510,6 +1689,7 @@ public sealed class MainForm : Form
 
             void Shot(string name)
             {
+                foreach (var k in knobGoal.Keys.ToList()) knobNow[k] = knobGoal[k];   // switches mid-animation would look wrong
                 using var bmp = new Bitmap(ClientSize.Width, ClientSize.Height);
                 using (var g = Graphics.FromImage(bmp)) OnPaint(new PaintEventArgs(g, new Rectangle(Point.Empty, ClientSize)));
                 bmp.Save(Path.Combine(st.Dir, name));
@@ -1540,6 +1720,61 @@ public sealed class MainForm : Form
                 var back = ImageCodec.Parse(flash);
                 sb.AppendLine($"flash: {flash.Length} bytes, parsed back {back.Count} entries, {ImageCodec.TotalFrames(back)} frames, names {string.Join(",", back.Select(b => b.Name))}");
                 foreach (var b in back) b.Dispose();
+            }
+            if (sim != null)
+            {
+                var u = (UltraLink)link;
+                var original = sim.Config.ToArray();
+                sb.AppendLine($"ultra: model={link.Model.Name()} state={u.State} pages=0x{ultraPages:X} page={ultraPage} cfg={(ucfg != null ? "loaded" : "missing")}");
+                if (ucfg != null)
+                {
+                    ucfg.Brightness = 45;
+                    ucfg.Glitch = true;
+                    SendConfigNow();
+                    u.ShowPage(5);
+                    await Task.Delay(800);
+                    bool kept = sim.Config.Length == original.Length && sim.Config.Where((b, i) => i != 5 && i != 15 && b != original[i]).Count() == 0;
+                    sb.AppendLine($"ultra settings: writes={sim.ConfigWrites} brightness={sim.Config[5]} glitch={sim.Config[15]} otherBytesKept={kept} simPage={sim.Page} uiPage={ultraPage}");
+                }
+                opText = "";
+                WriteAlbum();
+                var limit = DateTime.Now.AddSeconds(90);
+                while (link.Busy && DateTime.Now < limit) await Task.Delay(100);
+                await Task.Delay(600);
+                var expect = ImageCodec.BuildFrames(album, littleEndian: true);
+                bool same = sim.Image != null && sim.Image.SequenceEqual(expect);
+                sb.AppendLine($"ultra upload: busy={link.Busy} frames={sim.Frames} interval={sim.Interval} bytes={sim.Image?.Length} match={same} cfgFrames={(sim.Config.Length > 8 ? sim.Config[7] | (sim.Config[8] << 8) : -1)} op='{opText}' events='{sim.Events.Trim()}'");
+                Shot("page-ultra-done.png");
+            }
+            if (jsim != null)
+            {
+                var jl = (JadotLink)link;
+                sb.AppendLine($"jadot: board={jl.Board} info={link.Info} cfg={(jcfg != null ? Compat.Hex(jcfg.Pack()) : "missing")}");
+                if (jcfg != null)
+                {
+                    jcfg.Brightness = 99;
+                    jcfg.Rotation = 2;
+                    SendConfigNow();
+                    await Task.Delay(800);
+                    sb.AppendLine($"jadot settings: writes={jsim.DisplayWrites} brightness={jsim.Brightness} rotation={jsim.Rotation} follow={jsim.FollowPc}");
+                }
+                opText = "";
+                WriteAlbum();
+                var limit = DateTime.Now.AddSeconds(90);
+                while (link.Busy && DateTime.Now < limit) await Task.Delay(100);
+                await Task.Delay(300);
+                var expect = JadotLink.BuildGfm1(album, jadotStillSecs * 1000, jl.Board?.MaxFps ?? 45);
+                bool same = jsim.Data != null && jsim.Data.SequenceEqual(expect);
+                sb.AppendLine($"jadot upload: busy={link.Busy} bytes={jsim.Data?.Length} expected={expect.Length} match={same} erases={jsim.PreErases} op='{opText}' events='{jsim.Events.Trim()}'");
+                if (jsim.Data != null)
+                {
+                    int n = jsim.Data[10] | (jsim.Data[11] << 8);
+                    var delays = Enumerable.Range(0, Math.Min(n, 8)).Select(i => jsim.Data[56 + i * 2] | (jsim.Data[57 + i * 2] << 8));
+                    sb.AppendLine($"jadot gfm: frames={n} w={jsim.Data[6] | (jsim.Data[7] << 8)} h={jsim.Data[8] | (jsim.Data[9] << 8)} delays={string.Join(",", delays)}");
+                }
+                Shot("page-jadot-done.png");
+                settingsTab = 0;
+                Shot("page-jadot-settings.png");
             }
             sb.AppendLine($"readings: {history.Count}");
             foreach (var r in history.TakeLast(3)) sb.AppendLine($"  {r}");

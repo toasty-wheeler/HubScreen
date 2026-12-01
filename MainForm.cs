@@ -631,8 +631,10 @@ public sealed class MainForm : Form
         Gfx.Glow(g, w / 2, h * 0.4f, w * 0.6f, h * 0.55f, Theme.WithAlpha(Theme.Accent, Theme.IsDark ? 34 : 20));
 
         DrawHeader(g, m, w);
-        float powerH = S(210), top = S(84);
-        var power = new RectangleF(m, h - m - powerH, w - 2 * m, powerH);
+        // devices that don't send power readings get no power card: the album and settings take the room
+        bool showPower = !(link.IsOpen && !link.ReportsPower && !demo);
+        float powerH = showPower ? S(210) : 0, top = S(84);
+        var power = new RectangleF(m, showPower ? h - m - powerH : h - m + S(16), w - 2 * m, powerH);
         float setW = Compat.Clamp(w * 0.31f, S(340), S(400));
         var settings = new RectangleF(w - m - setW, top, setW, power.Y - S(16) - top);
         float leftW = settings.X - S(20) - m;
@@ -641,7 +643,8 @@ public sealed class MainForm : Form
         DrawFolder(g, folder);
         DrawActions(g, actions);
         DrawSettings(g, settings);
-        DrawPower(g, power);
+        if (showPower) DrawPower(g, power);
+        else chartPlot = RectangleF.Empty;
         if (menu != null) DrawMenu(g, menu, h);
     }
 
@@ -1264,18 +1267,6 @@ public sealed class MainForm : Form
     void DrawPower(Graphics g, RectangleF r)
     {
         Gfx.FillRound(g, r, S(12), Theme.P.Card);
-        if (link.IsOpen && !link.ReportsPower && !demo)
-        {
-            // the AudioX/HubX show power on their own screen but don't send it to the PC
-            var p = Theme.P;
-            Gfx.Text(g, "POWER", F.Section, p.Subtext, new RectangleF(r.X + S(20), r.Y + S(16), S(200), S(20)));
-            Gfx.Text(g, IsJadot ? $"The {link.DisplayName} doesn't send power readings to the PC."
-                    : $"The {link.DisplayName} shows voltage and current on its own Power page.", F.Body, p.Text,
-                new RectangleF(r.X, r.Y + r.Height / 2 - S(22), r.Width, S(24)), StringAlignment.Center);
-            Gfx.Text(g, IsJadot ? "So there's no graph here." : "It doesn't send the readings to the PC, so there's no graph here. Use \"Showing now\" to switch to it.", F.Caption, p.Subtext,
-                new RectangleF(r.X, r.Y + r.Height / 2 + S(4), r.Width, S(20)), StringAlignment.Center);
-            return;
-        }
         DrawChart(g, RectangleF.Inflate(r, -S(16), -S(14)), history.Count > 0 ? history[^1] : null);
     }
 

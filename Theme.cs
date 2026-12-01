@@ -96,6 +96,7 @@ public static class Glyphs
 {
     public const string Settings = "", Add = "", Folder = "", Chevron = "",
         Check = "", Close = "", Usb = "", Bolt = "",
+        Search = "\uE721", Key = "\uE8D7", Back = "\uE72B", Open = "\uE8A7",
         Pin = "", Pinned = "", Sun = "", Moon = "";
 }
 

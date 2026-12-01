@@ -5,10 +5,14 @@ using System.Runtime.InteropServices;
 
 namespace HubScreen;
 
-/// <summary>An album entry: one still frame or an animation, always 320x170.</summary>
+/// <summary>An album entry: one still frame or an animation at the connected screen's size (320x170 unless the screen says otherwise).</summary>
 public sealed class HubImage : IDisposable
 {
     public required string Name { get; init; }
+    /// <summary>The file it came from, so it can be redone at another screen size.</summary>
+    public string? Source { get; init; }
+    public bool Fill { get; init; }
+    public Size Size => Frames.Count > 0 ? Frames[0].Size : new Size(ImageCodec.Width, ImageCodec.Height);
     public required List<Bitmap> Frames { get; init; }
     public int DelayMs { get; set; } = 100;
 
@@ -32,7 +36,7 @@ public static class ImageCodec
     public static readonly string[] Extensions = [".jpg", ".jpeg", ".png", ".bmp", ".gif"];
 
     /// <summary>Loads a picture or GIF and scales every frame to the screen size.</summary>
-    public static HubImage Load(string path, bool fill, int maxFrames)
+    public static HubImage Load(string path, bool fill, int maxFrames, int w = Width, int h = Height)
     {
         using var src = Image.FromFile(path);
         var frames = new List<Bitmap>();
@@ -57,17 +61,33 @@ public static class ImageCodec
             for (int i = 0; i < take; i++)
             {
                 src.SelectActiveFrame(FrameDimension.Time, i);
-                frames.Add(Scale(src, fill));
+                frames.Add(Scale(src, fill, w, h));
             }
         }
         else
         {
-            frames.Add(Scale(src, fill));
+            frames.Add(Scale(src, fill, w, h));
         }
-        return new HubImage { Name = Path.GetFileName(path), Frames = frames, DelayMs = delay };
+        return new HubImage { Name = Path.GetFileName(path), Source = path, Fill = fill, Frames = frames, DelayMs = delay };
     }
 
-    static Bitmap Scale(Image src, bool fill)
+    /// <summary>The same album entry at another screen size: reloaded from its file when it still exists, otherwise rescaled.</summary>
+    public static HubImage Resize(HubImage img, int w, int h)
+    {
+        if (img.Source != null && File.Exists(img.Source))
+        {
+            try
+            {
+                var again = Load(img.Source, img.Fill, img.Frames.Count, w, h);
+                again.DelayMs = img.DelayMs;
+                return again;
+            }
+            catch { }
+        }
+        return new HubImage { Name = img.Name, Source = img.Source, Fill = img.Fill, DelayMs = img.DelayMs, Frames = img.Frames.Select(f => Scale(f, img.Fill, w, h)).ToList() };
+    }
+
+    static Bitmap Scale(Image src, bool fill, int Width, int Height)
     {
         var dst = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
         using var g = Graphics.FromImage(dst);
@@ -176,6 +196,7 @@ public static class ImageCodec
     /// <summary>32bpp bitmap -> RGB565 (big-endian for the Hub Pro, little-endian for AudioX/HubX).</summary>
     public static void Encode(Bitmap bmp, byte[] dst, int at, bool littleEndian = false)
     {
+        int Width = bmp.Width, Height = bmp.Height;
         var rect = new Rectangle(0, 0, Width, Height);
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try

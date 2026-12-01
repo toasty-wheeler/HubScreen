@@ -47,6 +47,14 @@ static class Program
             };
         }
 
+        else
+        {
+            // anything that goes wrong is written down, so a crash can be tracked down afterwards
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, e) => CrashLog.Write("UI", e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (_, e) => CrashLog.Write("fatal", e.ExceptionObject as Exception);
+        }
+
         using var mutex = new Mutex(true, @"Local\HubScreen.SingleInstance", out bool first);
         if (!first && selfTest == null)
         {
@@ -58,5 +66,28 @@ static class Program
         Application.SetCompatibleTextRenderingDefault(false);
         bool startHidden = args.Contains("--tray", StringComparer.OrdinalIgnoreCase);
         Application.Run(new MainForm(selfTest, startHidden));
+    }
+}
+
+/// <summary>Errors go to %LOCALAPPDATA%\HubScreen\crash.log (kept short), instead of a dialog or nothing at all.</summary>
+static class CrashLog
+{
+    public static string Path => System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HubScreen", "crash.log");
+
+    static DateTime lastUi;
+
+    public static void Write(string kind, Exception? ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path)!);
+            var fi = new FileInfo(Path);
+            if (fi.Exists && fi.Length > 512 * 1024) fi.Delete();
+            // the same error in every repaint would fill the log: at most one UI error a second
+            if (kind == "UI") { if ((DateTime.Now - lastUi).TotalSeconds < 1) return; lastUi = DateTime.Now; }
+            var nl = Environment.NewLine;
+            File.AppendAllText(Path, $"==== {DateTime.Now:yyyy-MM-dd HH:mm:ss} {kind} (v{typeof(CrashLog).Assembly.GetName().Version}){nl}{ex}{nl}{nl}");
+        }
+        catch { }
     }
 }

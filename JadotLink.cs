@@ -50,6 +50,13 @@ public sealed class JadotLink : HubDevice
     const long DefaultMaxPayload = 33550336, BigMaxPayload = 67104768;
 
     public override HubModel Model => HubModel.Jadot;
+    public override string DisplayName => Board?.Variant switch
+    {
+        "V1P" => "Jadot V1 Pro",
+        "V1" => "Jadot V1",
+        "V2" => "Jadot V2",
+        _ => "Jadot screen",
+    };
     public override bool CanClear => false;
     public override bool CanFactoryReset => false;
 
@@ -288,13 +295,15 @@ public sealed class JadotLink : HubDevice
         var frames = album.SelectMany(img => img.Frames.Select(f => (f, delay: img.Frames.Count > 1 ? img.DelayMs : stillMs))).ToList();
         if (frames.Count == 0) throw new InvalidOperationException("Add at least one image: the Jadot screen can't store an empty album.");
         if (frames.Count > 65535) throw new InvalidOperationException("Too many frames.");
-        int fb = ImageCodec.FrameBytes;
+        int w = frames[0].f.Width, h = frames[0].f.Height;
+        if (frames.Any(x => x.f.Width != w || x.f.Height != h)) throw new InvalidOperationException("The images aren't all the same size yet; try again in a moment.");
+        int fb = w * h * 2;
         long pixels = (long)frames.Count * fb;
         var buf = new byte[GfmHeader + frames.Count * 2 + pixels];
         Encoding.ASCII.GetBytes("GFM1").CopyTo(buf, 0);
         Compat.PutU16(buf, 4, 1);
-        Compat.PutU16(buf, 6, ImageCodec.Width);
-        Compat.PutU16(buf, 8, ImageCodec.Height);
+        Compat.PutU16(buf, 6, w);
+        Compat.PutU16(buf, 8, h);
         Compat.PutU16(buf, 10, frames.Count);
         Compat.PutU32(buf, 12, (uint)pixels);
         int minDelay = (1000 + maxFps - 1) / Math.Max(1, maxFps);
@@ -313,8 +322,8 @@ public sealed class JadotLink : HubDevice
     {
         if (busy) throw new InvalidOperationException("A write is already running.");
         var board = Board ?? throw new InvalidOperationException("The screen hasn't answered yet.");
-        if (board.Width != ImageCodec.Width || board.Height != ImageCodec.Height)
-            throw new InvalidOperationException($"This screen is {board.Width}×{board.Height}; HubScreen only makes 320×170 images.");
+        if (album.Any(i => i.Size != new Size(board.Width, board.Height)))
+            throw new InvalidOperationException($"The images aren't sized for this {board.Width}×{board.Height} screen yet; try again in a moment.");
         if (!board.Gfm1)
             throw new InvalidOperationException("This screen's firmware only takes the compressed GFM3 format, which HubScreen can't write yet.");
         int frames = ImageCodec.TotalFrames(album);

@@ -31,6 +31,8 @@ public sealed class MainForm : Form
     bool IsJadot => link is JadotLink;
     /// <summary>Hubs that store the album as one animation instead of separate images.</summary>
     bool OneAnimation => IsUltra || IsJadot;
+    /// <summary>Pixel size of the connected screen: 320x170 except the Jadot V2 (320x240).</summary>
+    Size ScreenSize => link is JadotLink { Board: { } b } ? new Size(b.Width, b.Height) : new Size(ImageCodec.Width, ImageCodec.Height);
     UltraConfig U => ucfg ?? UltraConfig.Blank();
 
     readonly System.Windows.Forms.Timer connectTimer = new() { Interval = 2000 };
@@ -91,11 +93,25 @@ public sealed class MainForm : Form
     sealed record MenuState(RectangleF Anchor, string[] Names, int Selected, Action<int> Pick, string[]? Glyphs = null);
     MenuState? menu;
 
+    // GIF search bar at the top middle: KLIPY | GIPHY halves, which open into a key or search field
+    enum BarMode { Closed, Key, Search }
+    BarMode barMode;
+    GifProvider barProvider;
+    TextBox? barBox;
+    RectangleF barRect;
+    GifDropDown? gifPanel;                                   // the results showing under the bar
+    readonly Dictionary<GifProvider, GifDropDown> gifResults = [];   // last results per service, kept while closed
+    readonly Dictionary<GifProvider, string> gifQuery = [];
+    string barNote = "";
+    bool barNoteError, barBusy;
+
     // animated switch knobs
     readonly Dictionary<string, float> knobNow = [], knobGoal = [];
 
     // GIF playback per album entry
     readonly Dictionary<HubImage, (int Frame, DateTime Next)> anim = [];
+    // where each animated album tile was last painted, so a new frame repaints just that tile
+    readonly Dictionary<HubImage, Rectangle> animRects = [];
 
     public MainForm(SelfTest? selfTest, bool startHidden)
     {
@@ -125,8 +141,9 @@ public sealed class MainForm : Form
         if (selfTest != null)
         {
             StartPosition = FormStartPosition.Manual;
-            Location = new Point(-5000, -5000);
+            Location = Ghost ? Screen.PrimaryScreen!.WorkingArea.Location : new Point(-5000, -5000);
             ShowInTaskbar = false;
+            if (Ghost) Opacity = 0.004;
         }
 
         tray = new NotifyIcon { Icon = IconArt.MakeIcon(SystemInformation.SmallIconSize.Width), Text = "HubScreen", Visible = selfTest == null };
@@ -204,7 +221,9 @@ public sealed class MainForm : Form
     void ApplyTheme()
     {
         Theme.LoadAccent();
+        bool wasDark = Theme.IsDark;
         Theme.IsDark = themeMode == 2 || (themeMode == 0 && Theme.SystemDark());
+        if (wasDark != Theme.IsDark) { CloseBar(); DropGifResults(); }      // their colours are the old theme's
         if (IsHandleCreated)
         {
             int dark = Theme.IsDark ? 1 : 0;
@@ -249,6 +268,8 @@ public sealed class MainForm : Form
     void SetScale(int dpi)
     {
         scale = dpi / 96f;
+        CloseBar();
+        DropGifResults();
         F.Dispose();
         F = new Fonts(scale);
         MinimumSize = new Size((int)S(1000), (int)S(720));
@@ -274,6 +295,68 @@ public sealed class MainForm : Form
 
     protected override bool ShowWithoutActivation => selfTest != null;
 
+    /// <summary>Self-test on screen but invisible and click-through, so Windows really paints it (off-screen windows get no WM_PAINT).</summary>
+    static readonly bool Ghost = Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST") is { Length: > 0 }
+                                 && Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_ONSCREEN") is { Length: > 0 };
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            if (Ghost) cp.ExStyle |= 0x20 | 0x80 | 0x08000000;   // WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            return cp;
+        }
+    }
+
+    /// <summary>Self-test: the window as a picture, with the search box and the GIF results drawn in (DrawToBitmap leaves child controls out).</summary>
+    void WindowShot(string path, int height)
+    {
+        using var bmp = new Bitmap(ClientSize.Width, height);
+        using (var g = Graphics.FromImage(bmp)) OnPaint(new PaintEventArgs(g, new Rectangle(Point.Empty, ClientSize)));
+        foreach (Control c in new Control?[] { barBox, gifPanel }.Where(c => c is { Visible: true })!)
+        {
+            using var cbmp = new Bitmap(c.Width, c.Height);
+            c.DrawToBitmap(cbmp, new Rectangle(0, 0, c.Width, c.Height));
+            using var g = Graphics.FromImage(bmp);
+            if (c.Region != null) { using var rgn = c.Region.Clone(); rgn.Translate(c.Left, c.Top); g.Clip = rgn; }   // the drop-down's rounded corners
+            g.DrawImage(cbmp, c.Left, c.Top);
+        }
+        bmp.Save(path);
+    }
+
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+
+    /// <summary>Self-test: three seconds of wheeling down through the GIFs a notch every 100 ms, timing everything on the UI thread.</summary>
+    async Task<string> MeasureGifScroll(GifDropDown gp)
+    {
+        timeBeginPeriod(1);
+        try
+        {
+            long m0 = mainPaintTicks, p0 = gp.PaintTicks, d0 = gp.DecodeTicks;
+            int mc0 = mainPaints, pc0 = gp.Paints, f0 = gp.FramesDrawn, r0 = gp.ResultCount, sf0 = gp.ScrollFrames;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double last = 0, worst = 0, nextWheel = 0;
+            int hitches = 0;
+            while (sw.ElapsedMilliseconds < 3000)
+            {
+                await Task.Delay(1);
+                double now = sw.Elapsed.TotalMilliseconds, gap = now - last;
+                last = now;
+                worst = Math.Max(worst, gap);
+                if (gap > 34) hitches++;                    // two 60 Hz frames or more without the UI thread getting free
+                if (now >= nextWheel) { gp.WheelDown(); nextWheel = now + 100; }
+            }
+            double secs = sw.Elapsed.TotalSeconds, ms = System.Diagnostics.Stopwatch.Frequency / 1000.0;
+            return $"scroll motion {(gp.ScrollFrames - sf0) / secs:0} frames/s; main window {(mainPaints - mc0) / secs:0} paints/s {(mainPaintTicks - m0) / ms / secs:0} ms/s ({(mainPaintTicks - m0) / ms / Math.Max(1, mainPaints - mc0):0.0} each); " +
+                   $"drop-down {(gp.Paints - pc0) / secs:0} paints/s {(gp.PaintTicks - p0) / ms / secs:0} ms/s; " +
+                   $"decoder {(gp.DecodeTicks - d0) / ms / secs:0} ms/s {(gp.FramesDrawn - f0) / secs:0} frames/s; " +
+                   $"UI stalls >34 ms: {hitches}, worst {worst:0} ms; results {r0}->{gp.ResultCount}";
+        }
+        finally { timeEndPeriod(1); }
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
@@ -286,10 +369,10 @@ public sealed class MainForm : Form
             sim = new UltraSim(b, model);
             ((UltraLink)link).Start(a, "COM5");
         }
-        else if (selfTest != null && Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_JADOT") is { Length: > 0 })
+        else if (selfTest != null && Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_JADOT") is { Length: > 0 } jadotName)
         {
             UseModel(HubModel.Jadot);
-            jsim = new JadotSim();
+            jsim = new JadotSim(jadotName.Equals("v2", StringComparison.OrdinalIgnoreCase));
             ((JadotLink)link).Start(jsim, "USB");
         }
         else { TryConnect(); connectTimer.Start(); }
@@ -344,7 +427,10 @@ public sealed class MainForm : Form
                 var (frame, next) = anim.GetValueOrDefault(img, (0, t));
                 if (t < next) continue;
                 anim[img] = ((frame + 1) % img.Frames.Count, t.AddMilliseconds(Math.Max(20, img.DelayMs)));
-                redraw = true;
+                if (tileDragging) redraw = true;              // the dragged copy follows the cursor
+                else if (animRects.TryGetValue(img, out var r) && !r.IsEmpty
+                         && !(gifPanel is { Visible: true } gp && gp.Bounds.Contains(r)))   // hidden under the GIF search: nothing to show
+                    Invalidate(r);
             }
         }
         int phase = DotPhase();
@@ -394,6 +480,7 @@ public sealed class MainForm : Form
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
+        if (barMode != BarMode.Closed && !barBusy && !barRect.Contains(e.Location)) CloseBar();
         int h = HitTest(e.Location);
         if (menu != null && (h < 0 || !elems[h].Menu))
         {
@@ -449,6 +536,11 @@ public sealed class MainForm : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        if (gifPanel is { Visible: true } gp && gp.Bounds.Contains(e.Location))
+        {
+            gp.WheelAt(new Point(e.X - gp.Left, e.Y - gp.Top), e.Delta);
+            return;
+        }
         float step = -e.Delta / 120f * S(70);
         if (settingsView.Contains(e.Location)) settingsScroll += step;     // clamped while painting
         else if (folderView.Contains(e.Location)) folderScroll += step;     // clamped while painting
@@ -462,6 +554,7 @@ public sealed class MainForm : Form
         if (e.KeyCode == Keys.Escape)
         {
             if (menu != null) menu = null;
+            else CloseBar();
             Invalidate();
         }
     }
@@ -510,8 +603,20 @@ public sealed class MainForm : Form
 
     protected override void OnPaintBackground(PaintEventArgs e) { }
 
+    long mainPaintTicks;
+    int mainPaints;
+
     protected override void OnPaint(PaintEventArgs e)
     {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        PaintMain(e);
+        mainPaintTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        mainPaints++;
+    }
+
+    void PaintMain(PaintEventArgs e)
+    {
+        animRects.Clear();
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
@@ -551,20 +656,303 @@ public sealed class MainForm : Form
         g.TranslateTransform(m - S(3), y - S(4));
         IconArt.Draw(g, S(36), shadow: false);
         g.Restore(st);
-        string title = connected ? link.Model.Name() : "Searching" + new string('.', DotPhase());
-        Gfx.Text(g, title, F.Title, p.Text, new RectangleF(m + S(40), y, S(300), S(28)));
-        Gfx.Text(g, statusText, F.Caption, statusColor ?? p.Subtext, new RectangleF(m + S(40), y + S(28), w * 0.45f, S(20)));
-
         // top right, as in the other apps: start with Windows, pin on top, theme
         var themeBtn = new RectangleF(w - m - S(124), y + S(4), S(124), S(36));
+        var startupAt = themeBtn.X - S(10) - S(36) - S(10) - S(196);
+
+        // top middle: the GIF search bar, as wide as fits between the title and the controls
+        float barLeft = m + S(250), barRight = startupAt - S(16);
+        float barW = Math.Min(S(480), barRight - barLeft);
+        var bar = new RectangleF(Compat.Clamp(w / 2 - barW / 2, barLeft, barRight - barW), themeBtn.Y, barW, S(36));
+
+        string title = connected ? link.DisplayName : "Searching" + new string('.', DotPhase());
+        float textW = bar.X - S(12) - (m + S(40));
+        Gfx.Text(g, title, F.Title, p.Text, new RectangleF(m + S(40), y, textW, S(28)));
+        Gfx.Text(g, statusText, F.Caption, statusColor ?? p.Subtext, new RectangleF(m + S(40), y + S(28), textW, S(20)));
+        DrawGifBar(g, bar);
+
         string[] themeNames = ["Auto", "Light", "Dark"];
         string ThemeGlyph(int mode) => mode == 1 ? Glyphs.Sun : mode == 2 ? Glyphs.Moon : Theme.IsDark ? Glyphs.Moon : Glyphs.Sun;
         IconButton(g, themeBtn, ThemeGlyph(themeMode), themeNames[themeMode], menu?.Anchor == themeBtn, () =>
             menu = new MenuState(themeBtn, themeNames, themeMode, SetThemeMode, [ThemeGlyph(0), Glyphs.Sun, Glyphs.Moon]));
         var pinBtn = new RectangleF(themeBtn.X - S(10) - S(36), themeBtn.Y, S(36), S(36));
         IconButton(g, pinBtn, onTop ? Glyphs.Pinned : Glyphs.Pin, null, onTop, ToggleOnTop);
-        var startup = new RectangleF(pinBtn.X - S(10) - S(196), themeBtn.Y, S(196), S(36));
+        var startup = new RectangleF(startupAt, themeBtn.Y, S(196), S(36));
         CompactToggle(g, startup, "startup", "Start with Windows", startWithWindows, SetStartWithWindows);
+    }
+
+    void DrawGifBar(Graphics g, RectangleF r)
+    {
+        var p = Theme.P;
+        barRect = r;
+        float rad = S(10);
+        if (barMode == BarMode.Closed)
+        {
+            if (barBox != null) barBox.Visible = false;
+            using var path = Gfx.Round(r, rad);
+            var st = g.Save();
+            g.SetClip(path, CombineMode.Intersect);
+            foreach (var pv in new[] { GifProvider.Klipy, GifProvider.Giphy })
+            {
+                var half = new RectangleF(pv == GifProvider.Klipy ? r.X : r.X + r.Width / 2, r.Y, r.Width / 2, r.Height);
+                var el = AddElem(half, () => OpenBar(pv));
+                var c = GifSearch.Brand(pv);
+                using (var b = new SolidBrush(IsHover(el) ? Theme.Mix(c, Theme.White, 0.2f) : c)) g.FillRectangle(b, half);
+                var on = GifSearch.OnBrand(pv);
+                string label = GifSearch.Name(pv);
+                float lw = g.MeasureString(label, F.Big).Width, gw = S(24), x0 = half.X + (half.Width - lw - gw) / 2;
+                Gfx.Text(g, Glyphs.Search, F.Icon, on, new RectangleF(x0, half.Y, gw, half.Height));
+                Gfx.Text(g, label, F.Big, on, new RectangleF(x0 + gw, half.Y, lw + S(4), half.Height));
+            }
+            g.Restore(st);
+            return;
+        }
+
+        var brand = GifSearch.Brand(barProvider);
+        var onBrand = GifSearch.OnBrand(barProvider);
+        string name = GifSearch.Name(barProvider);
+        Gfx.FillRound(g, r, rad, brand);
+        float pad = S(4), bh = r.Height - 2 * pad, rightW = S(36);
+        void Pill(RectangleF pr, string? glyph, string? text, Action click)
+        {
+            var el = AddElem(pr, barBusy ? null : click);
+            Gfx.FillRound(g, pr, S(7), Theme.WithAlpha(onBrand, IsHover(el) && !barBusy ? 60 : 28));
+            if (text == null) { Gfx.Text(g, glyph ?? "", F.Icon, onBrand, pr, StringAlignment.Center); return; }
+            float gx = glyph != null ? S(24) : 0;
+            float tw = g.MeasureString(text, F.Section).Width;
+            float x0 = pr.X + Math.Max(S(6), (pr.Width - tw - gx) / 2);
+            if (glyph != null) Gfx.Text(g, glyph, F.Glyph, onBrand, new RectangleF(x0, pr.Y, gx, pr.Height));
+            Gfx.Text(g, text, F.Section, onBrand, new RectangleF(x0 + gx, pr.Y, pr.Right - x0 - gx - S(2), pr.Height));
+        }
+
+        RectangleF left, box, right;
+        if (barMode == BarMode.Key)
+        {
+            // [Get API key] [paste the key ……… 70% ………] [✓]
+            float boxW = Math.Min(r.Width * 0.7f, r.Width - 4 * pad - rightW - S(116));
+            float leftW = r.Width - 4 * pad - rightW - boxW;
+            left = new RectangleF(r.X + pad, r.Y + pad, leftW, bh);
+            box = new RectangleF(left.Right + pad, r.Y + pad, boxW, bh);
+            right = new RectangleF(box.Right + pad, r.Y + pad, rightW, bh);
+            Pill(left, Glyphs.Open, "Get API key", () => OpenUrl(GifSearch.KeyPage(barProvider)));
+            Pill(right, barBusy ? null : Glyphs.Check, barBusy ? "…" : null, () => _ = AcceptBarKey());
+        }
+        else
+        {
+            // [← KLIPY] [Search KLIPY …………] [key] [search]
+            float leftW = g.MeasureString(name, F.Section).Width + S(36);
+            left = new RectangleF(r.X + pad, r.Y + pad, leftW, bh);
+            var keyBtn = new RectangleF(r.Right - pad - rightW - pad - S(32), r.Y + pad, S(32), bh);
+            right = new RectangleF(r.Right - pad - rightW, r.Y + pad, rightW, bh);
+            box = new RectangleF(left.Right + pad, r.Y + pad, keyBtn.X - pad - left.Right - pad, bh);
+            Pill(left, Glyphs.Back, name, CloseBar);
+            Pill(keyBtn, Glyphs.Key, null, () => SetBarMode(BarMode.Key, GifSearch.GetKey(barProvider) ?? ""));
+            Pill(right, Glyphs.Search, null, RunBarSearch);
+        }
+        Gfx.FillRound(g, box, S(7), Theme.WithAlpha(p.Bg, 255));
+
+        // the real text box sits on the painted one
+        var tb = EnsureBarBox();
+        int fontPx = (int)Math.Round(S(14));
+        if (Math.Abs(tb.Font.Size - fontPx) > 0.5f) tb.Font = new Font("Segoe UI", fontPx, GraphicsUnit.Pixel);
+        var bg = Theme.WithAlpha(p.Bg, 255);
+        if (tb.BackColor != bg) tb.BackColor = bg;
+        if (tb.ForeColor != p.Text) tb.ForeColor = p.Text;
+        int th = tb.PreferredHeight;
+        var bounds = new Rectangle((int)(box.X + S(8)), (int)(box.Y + (box.Height - th) / 2), (int)(box.Width - S(14)), th);
+        if (tb.Bounds != bounds) tb.Bounds = bounds;
+        if (!tb.Visible) tb.Visible = true;
+
+        if (gifPanel != null) { PlaceGifPanel(); return; }
+
+        // a note under the bar: what the key is for, or what went wrong
+        string note = barNote.Length > 0 ? barNote
+            : barMode == BarMode.Key ? $"Get a free key from {name}, paste it here and press Enter. It stays on this PC."
+            : "";
+        if (note.Length > 0)
+            Gfx.Text(g, note, F.Caption, barNoteError ? Theme.Red : p.Subtext, new RectangleF(r.X - S(40), r.Bottom + S(2), r.Width + S(80), S(18)), StringAlignment.Center);
+    }
+
+    /// <summary>The results pop down from the bar, as wide as the bar, down to near the bottom of the window.</summary>
+    void PlaceGifPanel()
+    {
+        if (gifPanel == null || barRect.Width <= 0) return;
+        int x = (int)barRect.X, y = (int)(barRect.Bottom + S(6)), w = (int)barRect.Width;
+        int h = (int)Math.Min(ClientSize.Height - y - S(16), S(640));
+        if (gifPanel.Left != x || gifPanel.Top != y || gifPanel.Width != w) gifPanel.SetBounds(x, y, w, gifPanel.Visible ? gifPanel.Height : (int)S(12));
+        gifPanel.SetTargetHeight(h);
+        if (!gifPanel.Visible) { gifPanel.Visible = true; gifPanel.BringToFront(); }
+    }
+
+    /// <summary>Hides the results; they stay ready for when the bar opens again.</summary>
+    void CloseGifPanel()
+    {
+        if (gifPanel == null) return;
+        gifPanel.Visible = false;
+        gifPanel = null;
+    }
+
+    /// <summary>Shows this service's results, made the first time.</summary>
+    void OpenGifPanel()
+    {
+        var pv = barProvider;
+        if (gifPanel?.Provider == pv) return;
+        CloseGifPanel();
+        if (!gifResults.TryGetValue(pv, out var d))
+        {
+            d = new GifDropDown(scale, pv) { Visible = false };
+            d.Pick = AddGif;
+            d.ChipClicked = word => { if (barBox != null) barBox.Text = word; RunBarSearch(); };
+            Controls.Add(d);
+            gifResults[pv] = d;
+        }
+        d.Collapse();
+        gifPanel = d;
+        PlaceGifPanel();
+    }
+
+    /// <summary>Throws away kept results (another key, another theme or DPI).</summary>
+    void DropGifResults(GifProvider? only = null)
+    {
+        foreach (var pv in gifResults.Keys.ToList())
+        {
+            if (only != null && pv != only) continue;
+            var d = gifResults[pv];
+            if (gifPanel == d) gifPanel = null;
+            Controls.Remove(d);
+            d.Dispose();
+            gifResults.Remove(pv);
+        }
+    }
+
+    /// <summary>Downloads a clicked GIF and adds it to the album; returns null when done, otherwise why not.</summary>
+    async Task<string?> AddGif(GifResult r)
+    {
+        string path;
+        try { path = await GifSearch.Save(r, CancellationToken.None); }
+        catch (Exception ex) { return GifSearch.Short(ex); }
+        int before = album.Count;
+        AddFiles([path]);
+        return album.Count > before ? null : "it couldn't be added to the album";
+    }
+
+    TextBox EnsureBarBox()
+    {
+        if (barBox != null) return barBox;
+        barBox = new TextBox { BorderStyle = BorderStyle.None, Visible = false, TabStop = false };
+        barBox.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                if (barMode == BarMode.Key) _ = AcceptBarKey();
+                else if (barMode == BarMode.Search) RunBarSearch();
+            }
+            else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CloseBar(); }
+        };
+        barBox.TextChanged += (_, _) => { if (barNote.Length > 0 && barNoteError) { barNote = ""; Invalidate(); } };
+        Controls.Add(barBox);
+        return barBox;
+    }
+
+    /// <summary>A half of the bar was clicked: ask for the key the first time, otherwise search.</summary>
+    void OpenBar(GifProvider pv)
+    {
+        barProvider = pv;
+        bool hasKey = GifSearch.GetKey(pv) != null;
+        SetBarMode(hasKey ? BarMode.Search : BarMode.Key, hasKey ? (gifQuery.GetValueOrDefault(pv) ?? "") : "");
+        if (hasKey && gifResults.TryGetValue(pv, out var kept) && kept.HasResults && kept.Query == barBox?.Text.Trim())
+        {
+            OpenGifPanel();
+            Invalidate();
+        }
+    }
+
+    void SetBarMode(BarMode mode, string text)
+    {
+        barMode = mode;
+        barNote = "";
+        barNoteError = false;
+        var tb = EnsureBarBox();
+        tb.Text = text;
+        tb.UseSystemPasswordChar = false;
+        string name = GifSearch.Name(barProvider);
+        GifSearch.SetCue(tb, mode == BarMode.Key ? $"Paste your {name} API key"
+            : barProvider == GifProvider.Giphy ? "Powered by GIPHY" : "Search KLIPY");
+        CloseGifPanel();
+        Invalidate();
+        Update();
+        if (mode != BarMode.Closed)
+        {
+            tb.Visible = true;
+            tb.Focus();
+            tb.SelectAll();
+        }
+    }
+
+    void CloseBar()
+    {
+        if (barMode == BarMode.Closed) return;
+        if (barMode == BarMode.Search && barBox != null) gifQuery[barProvider] = barBox.Text.Trim();
+        barMode = BarMode.Closed;
+        barNote = "";
+        CloseGifPanel();
+        if (barBox != null) { barBox.Visible = false; barBox.Text = ""; }
+        Focus();
+        Invalidate();
+    }
+
+    async Task AcceptBarKey()
+    {
+        if (barBusy || barBox == null) return;
+        string key = barBox.Text.Trim();
+        var pv = barProvider;
+        if (key.Length == 0)
+        {
+            if (GifSearch.GetKey(pv) != null) { GifSearch.SetKey(pv, null); barNote = $"{GifSearch.Name(pv)} key removed."; barNoteError = false; }
+            else { barNote = "Paste the key first, or click Get API key to make one."; barNoteError = true; }
+            Invalidate();
+            return;
+        }
+        barBusy = true;
+        barNote = "Checking the key…";
+        barNoteError = false;
+        barBox.ReadOnly = true;
+        Invalidate();
+        string? problem;
+        try { problem = await GifSearch.TestKey(pv, key, CancellationToken.None); }
+        finally { barBusy = false; if (barBox != null) barBox.ReadOnly = false; }
+        if (barMode != BarMode.Key || barProvider != pv) return;
+        if (problem != null)
+        {
+            barNote = $"That key didn't work: {problem}";
+            barNoteError = true;
+            Invalidate();
+            barBox?.Focus();
+            return;
+        }
+        GifSearch.SetKey(pv, key);
+        DropGifResults(pv);
+        SetBarMode(BarMode.Search, "");
+        barNote = $"{GifSearch.Name(pv)} key saved.";
+        Invalidate();
+    }
+
+    void RunBarSearch()
+    {
+        string q = barBox?.Text.Trim() ?? "";
+        if (q.Length == 0) return;
+        barNote = "";
+        gifQuery[barProvider] = q;
+        OpenGifPanel();
+        Invalidate();
+        if (gifPanel!.Query != q || !gifPanel.HasResults) _ = gifPanel.Search(q);
+    }
+
+    static void OpenUrl(string url)
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch { }
     }
 
     void CompactToggle(Graphics g, RectangleF r, string key, string label, bool value, Action<bool> set)
@@ -616,7 +1004,7 @@ public sealed class MainForm : Form
         float gap = S(14), minW = S(200);
         int cols = Math.Max(1, (int)((view.Width + gap) / (minW + gap)));
         float tw = (view.Width - gap * (cols - 1)) / cols;
-        float imgH = tw * ImageCodec.Height / ImageCodec.Width;
+        float imgH = tw * ScreenSize.Height / ScreenSize.Width;
         return new TileLayout(view, cols, tw, imgH, imgH + S(30), gap);
     }
 
@@ -746,7 +1134,11 @@ public sealed class MainForm : Form
         Gfx.Text(g, Glyphs.Add, F.IconBig, Theme.Accent, new RectangleF(img.X, img.Y + img.Height / 2 - S(38), img.Width, S(40)), StringAlignment.Center);
         Gfx.Text(g, fileDragOver ? "Drop to add" : "Add or drag and drop images…", F.Body, p.Text,
                  new RectangleF(img.X + S(8), img.Y + img.Height / 2 + S(6), img.Width - S(16), S(22)), StringAlignment.Center);
-        Gfx.Text(g, "JPG, PNG, BMP or GIF", F.Caption, p.Subtext, new RectangleF(tr.X, img.Bottom + S(6), tr.Width, S(18)), StringAlignment.Center);
+        // below the tile: a link to the online GIF search
+        var link = new RectangleF(tr.X + S(20), img.Bottom + S(4), tr.Width - S(40), S(22));
+        var linkEl = AddElem(Clip(link, view), SearchGifs);
+        Gfx.Text(g, "or search GIFs online", F.Caption, IsHover(linkEl) ? Theme.Mix(Theme.Accent, p.Text, 0.25f) : Theme.Accent,
+                 new RectangleF(tr.X, img.Bottom + S(6), tr.Width, S(18)), StringAlignment.Center);
     }
 
     Bitmap CurrentFrame(HubImage img) =>
@@ -784,6 +1176,7 @@ public sealed class MainForm : Form
             Gfx.StrokeRound(g, ir, S(10), Theme.WithAlpha(p.Subtext, 120), S(1.5), dashed: true);
         }
         else DrawRoundedImage(g, CurrentFrame(img), ir, S(10));
+        if (img.Frames.Count > 1) animRects[img] = Rectangle.Ceiling(Clip(ir, view));
         if (dropTarget) Gfx.StrokeRound(g, RectangleF.Inflate(ir, S(2), S(2)), S(12), Theme.Accent, S(2.5));
 
         // GIF badge
@@ -876,8 +1269,8 @@ public sealed class MainForm : Form
             // the AudioX/HubX show power on their own screen but don't send it to the PC
             var p = Theme.P;
             Gfx.Text(g, "POWER", F.Section, p.Subtext, new RectangleF(r.X + S(20), r.Y + S(16), S(200), S(20)));
-            Gfx.Text(g, IsJadot ? $"The {link.Model.Name()} doesn't send power readings to the PC."
-                    : $"The {link.Model.Name()} shows voltage and current on its own Power page.", F.Body, p.Text,
+            Gfx.Text(g, IsJadot ? $"The {link.DisplayName} doesn't send power readings to the PC."
+                    : $"The {link.DisplayName} shows voltage and current on its own Power page.", F.Body, p.Text,
                 new RectangleF(r.X, r.Y + r.Height / 2 - S(22), r.Width, S(24)), StringAlignment.Center);
             Gfx.Text(g, IsJadot ? "So there's no graph here." : "It doesn't send the readings to the PC, so there's no graph here. Use \"Showing now\" to switch to it.", F.Caption, p.Subtext,
                 new RectangleF(r.X, r.Y + r.Height / 2 + S(4), r.Width, S(20)), StringAlignment.Center);
@@ -1425,6 +1818,15 @@ public sealed class MainForm : Form
         if (dlg.ShowDialog(this) == DialogResult.OK) AddFiles(dlg.FileNames);
     }
 
+    void SearchGifs()
+    {
+        // the service the user has a key for (KLIPY first); without any key, open the bar to paste one
+        var pv = GifSearch.GetKey(GifProvider.Klipy) != null || GifSearch.GetKey(GifProvider.Giphy) == null ? GifProvider.Klipy : GifProvider.Giphy;
+        if (barMode != BarMode.Closed) pv = barProvider;
+        if (barMode != BarMode.Closed && barProvider == pv) { barBox?.Focus(); return; }
+        OpenBar(pv);
+    }
+
     void AddFiles(IEnumerable<string> files)
     {
         var errors = new StringBuilder();
@@ -1435,7 +1837,7 @@ public sealed class MainForm : Form
                 int maxFrames = 0;
                 if (cfg.AlbumTrimFrames != 0 && MaxFrames > 0)
                     maxFrames = Math.Max(1, MaxFrames - ImageCodec.TotalFrames(album));
-                var img = ImageCodec.Load(f, cfg.AlbumFill != 0, maxFrames);
+                var img = ImageCodec.Load(f, cfg.AlbumFill != 0, maxFrames, ScreenSize.Width, ScreenSize.Height);
                 if (IsUltra && ucfg != null && album.Count == 0 && img.Frames.Count > 1) ucfg.GifInterval = img.DelayMs;
                 album.Add(img);
             }
@@ -1598,7 +2000,27 @@ public sealed class MainForm : Form
             : link is JadotLink { Board: { } b } ? $"  ·  {b.Variant} board, up to {b.MaxFrames} frames" : "";
         SetStatus($"{link.PortName}  ·  firmware {info.FwText}  ·  {Math.Round(info.FlashSize / 1048576.0)} MB storage{note}", null);
         AddLog($"hw_id=0x{info.HwId:X8} fw={info.FwText} flash={info.FlashSize} maxFrames={info.MaxFrames}");
+        FitAlbumToScreen();
         try { link.RequestConfig(); } catch (Exception ex) { AddLog("config request failed: " + ex.Message); }
+    }
+
+    /// <summary>Redoes album images that were made for a screen of another size (e.g. after plugging in a Jadot V2).</summary>
+    void FitAlbumToScreen()
+    {
+        var size = ScreenSize;
+        int redone = 0;
+        for (int i = 0; i < album.Count; i++)
+        {
+            if (album[i].Size == size) continue;
+            var old = album[i];
+            album[i] = ImageCodec.Resize(old, size.Width, size.Height);
+            old.Dispose();
+            redone++;
+        }
+        if (redone == 0) return;
+        anim.Clear();
+        AddLog($"resized {redone} image(s) for the {size.Width}x{size.Height} screen");
+        Invalidate();
     }
 
     void OnConfig(byte[] body)
@@ -1676,6 +2098,112 @@ public sealed class MainForm : Form
         try
         {
             if (st.AddFiles.Length > 0) { await Task.Delay(1500); AddFiles(st.AddFiles); }
+            var gifReport = new StringBuilder();
+            if (Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_GIFSEARCH") is { Length: > 0 } gq)
+            {
+                // the bar and the search window, off-screen, against the API given in HUBSCREEN_TEST_GIFAPI
+                void BarShot(string name) => WindowShot(Path.Combine(st.Dir, name), gifPanel != null ? ClientSize.Height : (int)S(110));
+                BarShot("gifbar-closed.png");
+                OpenBar(GifProvider.Klipy);
+                gifReport.AppendLine($"bar after clicking KLIPY without a key: {barMode}");
+                BarShot("gifbar-key.png");
+                barBox!.Text = "wrongkey";
+                await AcceptBarKey();
+                gifReport.AppendLine($"wrong key: mode={barMode} note='{barNote}' saved={GifSearch.GetKey(GifProvider.Klipy) ?? "none"}");
+                BarShot("gifbar-key-wrong.png");
+                barBox.Text = "testkey";
+                await AcceptBarKey();
+                gifReport.AppendLine($"good key: mode={barMode} note='{barNote}' saved={GifSearch.GetKey(GifProvider.Klipy) ?? "none"}");
+                barBox.Text = gq;
+                BarShot("gifbar-search.png");
+                CloseBar();
+                OpenBar(GifProvider.Giphy);
+                BarShot("gifbar-key-giphy.png");
+                barBox.Text = "testkey";
+                await AcceptBarKey();
+                CloseBar();
+
+                foreach (var pv in new[] { GifProvider.Klipy, GifProvider.Giphy })
+                {
+                    OpenBar(pv);
+                    BarShot($"gif-drop-{pv}-empty.png".ToLowerInvariant());
+                    gifReport.AppendLine($"{pv} before searching: dropdown={(gifPanel == null ? "none" : "open")}");
+                    barBox!.Text = gq;
+                    RunBarSearch();
+                    var gp = gifPanel!;
+                    await gp.Idle;
+                    var wait = DateTime.Now.AddSeconds(20);
+                    while (gp.PreviewsLoaded < gp.ResultCount && DateTime.Now < wait) await Task.Delay(200);
+                    int firstPage = gp.ResultCount;
+                    await Task.Delay(600);         // let it finish popping down
+                    BarShot($"gif-drop-{pv}.png".ToLowerInvariant());
+                    gp.ChipScroll = 10000;
+                    gifReport.AppendLine($"  tiles {gp.TileSizes()}; bubbles scroll to {gp.ChipScroll:0}");
+                    BarShot($"gif-drop-{pv}-chips.png".ToLowerInvariant());
+                    gp.ChipScroll = 0;
+                    // endless scrolling: scroll to the bottom and wait for the next page
+                    for (int k = 0; k < 2; k++)
+                    {
+                        int had = gp.ResultCount;
+                        gp.ScrollToBottom();
+                        wait = DateTime.Now.AddSeconds(10);
+                        while (gp.ResultCount == had && DateTime.Now < wait) await Task.Delay(100);
+                        await gp.Idle;
+                    }
+                    // how long a full repaint of the results takes (scrolling repaints all of it)
+                    gifReport.AppendLine($"  repaint while scrolling: {gp.PaintTimeMs():0.0} ms");
+                    int albumBefore = album.Count;
+                    await gp.PickAt(0);
+                    BarShot($"gif-drop-{pv}-added.png".ToLowerInvariant());
+                    gifReport.AppendLine($"{pv} drop-down '{gq}': first page={firstPage} after scrolling={gp.ResultCount} previews={gp.PreviewsLoaded} added={gp.AddedCount} album {albumBefore}->{album.Count} status='{gp.StatusText}'");
+                    CloseBar();
+                    gifReport.AppendLine($"  after closing: shown={(gifPanel == null ? "no" : "yes")} kept={gifResults.ContainsKey(pv)}");
+                    int calls = GifSearch.ApiCalls;
+                    OpenBar(pv);
+                    await Task.Delay(400);
+                    gifReport.AppendLine($"  reopened: text='{barBox!.Text}' shown={(gifPanel == gp ? "same results" : "no")} results={gp.ResultCount} added={gp.AddedCount} new API calls={GifSearch.ApiCalls - calls}");
+                    RunBarSearch();      // Enter again on the same words
+                    await Task.Delay(200);
+                    gifReport.AppendLine($"  same search again: new API calls={GifSearch.ApiCalls - calls}");
+                    CloseBar();
+                }
+            }
+            if (Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_GIFPERF") is { Length: > 0 } && Environment.GetEnvironmentVariable("HUBSCREEN_TEST_GIFAPI") is { Length: > 0 })
+                GifSearch.SetKey(GifProvider.Giphy, "testkey");              // fake server: no real key, no real API calls
+            if (Environment.GetEnvironmentVariable("HUBSCREEN_SELFTEST_GIFPERF") is { Length: > 0 } pqs && GifSearch.GetKey(GifProvider.Giphy) != null)
+            {
+                // real GIPHY searches with the saved key, timing the UI while wheeling down through the results
+                gifReport.AppendLine($"real GIPHY, window {(Ghost ? "on screen (really painted)" : "off screen")}, {ClientSize.Width}x{ClientSize.Height}, scale {scale:0.##}");
+                int n = 0;
+                foreach (var pq in pqs.Split('|'))
+                {
+                    OpenBar(GifProvider.Giphy);
+                    if (!Ghost) using (var lb = new Bitmap(ClientSize.Width, ClientSize.Height)) DrawToBitmap(lb, ClientRectangle);
+                    barBox!.Text = pq;
+                    RunBarSearch();
+                    if (!Ghost) using (var lb = new Bitmap(ClientSize.Width, ClientSize.Height)) DrawToBitmap(lb, ClientRectangle);
+                    var gp = gifPanel!;
+                    await gp.Idle;
+                    var wait = DateTime.Now.AddSeconds(30);
+                    while (gp.PreviewsLoaded < Math.Min(gp.ResultCount, 16) && DateTime.Now < wait) await Task.Delay(200);
+                    await Task.Delay(1000);
+                    gifReport.AppendLine($"'{pq}' decoder check: {gp.CompareDecoders(24)}");
+                    if (n == 0) WindowShot(Path.Combine(st.Dir, "gif-window.png"), ClientSize.Height);
+                    if (n == 0) using (var bmp = new Bitmap(gp.Width, gp.Height)) { gp.DrawToBitmap(bmp, new Rectangle(0, 0, gp.Width, gp.Height)); bmp.Save(Path.Combine(st.Dir, "gif-real-giphy.png")); }
+                    gifReport.AppendLine($"'{pq}' album {album.Count} ({album.Count(a => a.Frames.Count > 1)} animated): {await MeasureGifScroll(gp)}");
+                    if (n == 0)
+                    {
+                        // the same again with a GIF from the results in the album, playing in the main window
+                        gp.ScrollToTop();
+                        await gp.PickAt(0);
+                        await Task.Delay(500);
+                        gifReport.AppendLine($"'{pq}' album {album.Count} ({album.Count(a => a.Frames.Count > 1)} animated): {await MeasureGifScroll(gp)}");
+                    }
+                    CloseBar();
+                    n++;
+                }
+                gifReport.AppendLine($"  API calls={GifSearch.ApiCalls}");
+            }
             var until = DateTime.Now.AddSeconds(st.Seconds);
             while (DateTime.Now < until) await Task.Delay(100);
 
@@ -1770,12 +2298,21 @@ public sealed class MainForm : Form
                 {
                     int n = jsim.Data[10] | (jsim.Data[11] << 8);
                     var delays = Enumerable.Range(0, Math.Min(n, 8)).Select(i => jsim.Data[56 + i * 2] | (jsim.Data[57 + i * 2] << 8));
-                    sb.AppendLine($"jadot gfm: frames={n} w={jsim.Data[6] | (jsim.Data[7] << 8)} h={jsim.Data[8] | (jsim.Data[9] << 8)} delays={string.Join(",", delays)}");
+                    sb.AppendLine($"jadot album sizes: {string.Join(",", album.Select(a => $"{a.Size.Width}x{a.Size.Height}").Distinct())}");
+                sb.AppendLine($"jadot gfm: frames={n} w={jsim.Data[6] | (jsim.Data[7] << 8)} h={jsim.Data[8] | (jsim.Data[9] << 8)} delays={string.Join(",", delays)}");
                 }
+                // a screen of the other size: every image is redone from its file (or rescaled) with its frames and timing kept
+                var other = ScreenSize.Height == 240 ? new Size(320, 170) : new Size(320, 240);
+                var redone = album.Select(a => ImageCodec.Resize(a, other.Width, other.Height)).ToList();
+                var bare = ImageCodec.Resize(new HubImage { Name = "x", Frames = [new Bitmap(album[0].Frames[0])] }, other.Width, other.Height);
+                sb.AppendLine($"jadot resize to {other.Width}x{other.Height}: {string.Join(",", redone.Select(r => $"{r.Size.Width}x{r.Size.Height}/{r.Frames.Count}f/{r.DelayMs}ms"))} noFile={bare.Size.Width}x{bare.Size.Height}");
+                foreach (var r in redone) r.Dispose();
+                bare.Dispose();
                 Shot("page-jadot-done.png");
                 settingsTab = 0;
                 Shot("page-jadot-settings.png");
             }
+            if (gifReport.Length > 0) sb.Append(gifReport);
             sb.AppendLine($"readings: {history.Count}");
             foreach (var r in history.TakeLast(3)) sb.AppendLine($"  {r}");
             sb.AppendLine($"album: {album.Count} entries, {ImageCodec.TotalFrames(album)} frames");
@@ -1789,6 +2326,10 @@ public sealed class MainForm : Form
             File.WriteAllText(Path.Combine(st.Dir, "error.txt"), ex.ToString());
         }
         link.Close();
+        // no more painting while the process shuts down: .NET frees the drawing buffers during Exit,
+        // and a WM_PAINT arriving then crashes inside GDI+
+        frameTimer.Stop();
+        Hide();
         Environment.Exit(0);
     }
 }

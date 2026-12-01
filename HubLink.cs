@@ -46,7 +46,7 @@ public static class HubModels
     {
         HubModel.AudioX => "HM AudioX",
         HubModel.HubX => "HM HubX",
-        HubModel.Jadot => "Jadot V1 Pro",
+        HubModel.Jadot => "Jadot screen",
         _ => "HM Hub Pro",
     };
 
@@ -63,6 +63,8 @@ public static class HubModels
 public abstract class HubDevice : IDisposable
 {
     public abstract HubModel Model { get; }
+    /// <summary>Name for the title bar; the Jadot link refines it once the screen says which board it is.</summary>
+    public virtual string DisplayName => Model.Name();
     public string? PortName { get; protected set; }
     public DeviceInfo? Info { get; protected set; }
     public abstract bool IsOpen { get; }

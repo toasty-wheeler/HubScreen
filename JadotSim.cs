@@ -17,6 +17,10 @@ sealed class JadotSim : IBulkPipe
     public string Events = "";
     MemoryStream? incoming;
     long expected;
+    readonly bool v2;
+
+    /// <param name="v2">Answer as the 2.4" 320x240 Jadot V2 instead of the 1.9" V1 Pro.</param>
+    public JadotSim(bool v2 = false) => this.v2 = v2;
 
     void Reply(string s)
     {
@@ -44,7 +48,7 @@ sealed class JadotSim : IBulkPipe
         switch (cmd)
         {
             case 9: Reply("PONG,A1"); break;
-            case 7: Reply("JED,ef4017,64,8,7.9,70,320,170,GFM2,GFM3,LZ4P,HW=V1P"); break;
+            case 7: Reply(v2 ? "JED,ef4017,64,8,7.9,50,320,240,GFM2,GFM3,LZ4P,HW=V2" : "JED,ef4017,64,8,7.9,70,320,170,GFM2,GFM3,LZ4P,HW=V1P"); break;
             case 12: Reply("FW,1,info,01025200,0,app"); break;
             case 8:
                 switch (Arg(0))

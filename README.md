@@ -28,6 +28,8 @@ HubScreen finds whichever of these is plugged in and shows the settings that dev
 | **HM HubX** | `C019:B300` | COM port | One animation | Brightness, sleep, glitch effect, current page, tilt to change page | Shown on the hub only | Built from the hmlab.tech web driver, not tested on hardware yet |
 | **Jadot V1 / V1 Pro / V2** (佳点, jadot.cn; V1 Pro 1.9" 320×170, V2 2.4" 320×240) | `0483:66AA`, `0483:66AB`, `2E3C:5753` | WinUSB | One animation | Brightness, orientation, sleep | Not sent to the PC | Built from the jadot.cn web tool, not tested on hardware yet |
 
+Hubs that don't send power readings to the PC get no power graph in the window; the album and settings use that space instead.
+
 Not supported: the HM LinkX, the Jadot V3, and Jadot firmware that only accepts its compressed GFM3 format (HubScreen says so when it connects). HubScreen never updates a device's firmware; use the maker's web tool for that.
 
 If an untested device misbehaves, open an issue and paste the log (the Hub tab › Copy log).
